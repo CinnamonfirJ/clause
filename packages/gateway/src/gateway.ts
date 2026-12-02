@@ -1,7 +1,12 @@
 /**
- * The Clause gateway (PRD §6): x402 quote → voucher verification → proxy to seller →
- * hash raw bytes → collect seller signature → attest arrival/statusOK → respond.
- * Settlement is deferred to the crank (batch adjudication by ClauseEscrow).
+ * The Clause gateway: x402 quote → voucher → lock the price in an escrow pot → proxy to the seller →
+ * hash the raw bytes, check the seller's signed receipt → on-chain Success claim or Failed refund → respond.
+ *
+ * Then the pot rules run on-chain:
+ *   seller Failed (or never answered) → refunded immediately
+ *   buyer Confirm                     → paid immediately           (POST /v1/calls/:id/confirm)
+ *   buyer Dispute                     → the circuit judges it       (POST /v1/calls/:id/dispute)
+ *   buyer silent                      → paid when the window ends   (crank → finalizeMany)
  */
 import { Wallet } from 'ethers';
 import {
@@ -16,11 +21,15 @@ import {
   hash8,
   hexToBytes,
   randomBytes32,
+  recoverCallActionSigner,
   recoverGatewaySigner,
   recoverSellerSigner,
   recoverVoucherSigner,
   sameAddress,
+  signCallAction,
   signGatewayAttestation,
+  withinTransit,
+  MAX_TRANSIT_SKEW,
   TEMPLATES,
   toleranceFromBps,
   verdictOf,
@@ -32,12 +41,13 @@ import {
   type PaymentPayload,
   type PaymentRequiredBody,
   type PaymentResponse,
+  type PotState,
   type SignedVoucher,
 } from '@clause/core';
 import type { Config } from './config.js';
 import { nowSec, type CallRow, type ServiceRow, type Store } from './db.js';
 import { fetchDelivery, fetchQuote, SellerError } from './seller-client.js';
-import type { Settlement } from './settlement/types.js';
+import { ChainError, type ResolvedEvent, type Settlement } from './settlement/types.js';
 
 export class HttpError extends Error {
   constructor(readonly status: number, message: string, readonly details: Record<string, unknown> = {}) {
@@ -52,7 +62,7 @@ export interface PaidResponse {
   payment: PaymentResponse;
 }
 
-const MIN_SETTLE_WINDOW = 15; // seconds the crank needs between delivery and voucher expiry
+const MIN_SETTLE_WINDOW = 15; // seconds needed between delivery and voucher expiry to land the claim
 
 function isHex(s: unknown, bytes: number): s is string {
   return typeof s === 'string' && new RegExp(`^0x[0-9a-fA-F]{${bytes * 2}}$`).test(s);
@@ -81,6 +91,16 @@ export function validateVoucherShape(v: any): asserts v is SignedVoucher {
     typeof v.sig === 'string' &&
     /^0x[0-9a-fA-F]{130}$/.test(v.sig);
   if (!ok) throw new HttpError(400, 'malformed voucher in PAYMENT-SIGNATURE');
+}
+
+/** The numeric `value` of a JSON body, when it has one. */
+function jsonValue(bytes: Uint8Array): number | null {
+  try {
+    const v = JSON.parse(new TextDecoder().decode(bytes))?.value;
+    return typeof v === 'number' ? v : null;
+  } catch {
+    return null;
+  }
 }
 
 export class Gateway {
@@ -166,6 +186,7 @@ export class Gateway {
       escrow: this.cfg.escrowAddress,
       chainId: this.cfg.chainId,
       mode: this.cfg.mode,
+      disputeWindow: this.cfg.disputeWindow,
     };
     return {
       x402Version: X402_VERSION,
@@ -182,7 +203,7 @@ export class Gateway {
           resource,
           description: `${service.name} — refund-protected by Clause (Template ${service.template})`,
           mimeType: 'application/json',
-          extra: { settlement: 'deferred-batch', deviation: X402_DEVIATION_NOTE },
+          extra: { settlement: 'escrow-pot', disputeWindow: this.cfg.disputeWindow, deviation: X402_DEVIATION_NOTE },
         },
       ],
       extensions: { clause: ext },
@@ -251,9 +272,19 @@ export class Gateway {
       throw e;
     }
 
-    // Proxy to the seller and attest.
+    // Step 1 — the buyer pays into the pot: lock the price on-chain before the seller does any work.
+    try {
+      const { txHash } = await this.settlement.open(v);
+      this.store.markOpen(v.callId, txHash);
+    } catch (e: any) {
+      const reason = e instanceof ChainError ? e.reason : String(e?.message ?? e);
+      this.store.markError(v.callId, `pot not opened: ${reason}`);
+      throw new HttpError(402, 'could not lock the payment in the escrow — nothing was charged', { reason });
+    }
+
+    // Step 3 — the seller delivers and signs its receipt.
     const limit = quote.deadline + service.grace;
-    const timeoutMs = Math.max(2000, Math.min(30_000, (limit - now + 5) * 1000));
+    const timeoutMs = Math.max(2000, Math.min(30_000, (limit - nowSec() + 5) * 1000));
     const d = await fetchDelivery(service, query, {
       callId: v.callId,
       quoteRef: quote.quoteRef,
@@ -266,56 +297,149 @@ export class Gateway {
     let fields: Omit<AttestationData, 'sellerSig' | 'gatewaySig'>;
     let sellerSig = '0x';
     let failureReason: string | null = null;
+    let sellerFailureSig: string | null = null;
     if (d.ok) {
       const responseHash = hash8(d.bytes);
-      const receipt = { callId: v.callId, responseHash, deliveredValue: d.value };
-      if (sameAddress(recoverSellerSigner(domain, receipt, d.signature), service.signer)) {
-        fields = { ...receipt, arrival, statusOK: true };
-        sellerSig = d.signature;
-      } else {
+      const receipt = { callId: v.callId, responseHash, deliveredValue: d.value, sentAt: d.sentAt };
+      const bodyValue = jsonValue(d.bytes);
+      if (!sameAddress(recoverSellerSigner(domain, receipt, d.signature), service.signer)) {
         failureReason = 'seller signature did not match the delivered bytes';
-        fields = { callId: v.callId, responseHash: ZERO_HASH8, deliveredValue: 0, arrival, statusOK: false };
+      } else if (!withinTransit(d.sentAt, arrival)) {
+        // The escrow would refuse this claim (ArrivalOutOfBounds): a clock more than MAX_TRANSIT_SKEW off, or a false send time.
+        failureReason = `seller send time is ${arrival - d.sentAt} s from arrival (limit ±${MAX_TRANSIT_SKEW} s): clock skew or a false timestamp`;
+      } else if (bodyValue !== null && bodyValue !== d.value) {
+        // The circuit judges the signed value; the buyer reads the body. They must be the same number.
+        failureReason = `seller signed value ${d.value} but the body says ${bodyValue}`;
       }
+      fields = failureReason
+        ? { callId: v.callId, responseHash: ZERO_HASH8, deliveredValue: 0, sentAt: 0, arrival, statusOK: false }
+        : { ...receipt, arrival, statusOK: true };
+      if (!failureReason) sellerSig = d.signature;
     } else {
       failureReason = d.reason;
-      fields = { callId: v.callId, responseHash: ZERO_HASH8, deliveredValue: 0, arrival, statusOK: false };
+      if (d.failureSig && sameAddress(recoverCallActionSigner(domain, 'Failure', v.callId, d.failureSig), service.signer)) sellerFailureSig = d.failureSig;
+      fields = { callId: v.callId, responseHash: ZERO_HASH8, deliveredValue: 0, sentAt: 0, arrival, statusOK: false };
     }
     const gatewaySig = await signGatewayAttestation(this.attester, domain, fields);
     const attestation: AttestationData = { ...fields, sellerSig, gatewaySig };
     const input = buildInput(v, attestation, service.grace);
-    const expectedVerdict = verdictOf(service.template, input);
     const delivered = d.ok && failureReason === null;
-
-    this.store.attestCall(v.callId, {
+    this.store.recordDelivery(v.callId, {
       attestation,
       responseBody: delivered ? (d as any).bytes : null,
       responseStatus: delivered ? 200 : 502,
       responseType: delivered ? (d as any).contentType : 'application/json',
       failureReason,
-      expectedVerdict,
+      expectedVerdict: verdictOf(service.template, input),
       inputHex: bytesToHex(input),
     });
+
+    if (delivered) {
+      // Success: put the seller's signed receipt on-chain. The dispute window starts now.
+      try {
+        const { txHash, disputeUntil } = await this.settlement.claim(attestation);
+        this.store.markClaimed(v.callId, txHash, disputeUntil);
+      } catch (e: any) {
+        // Delivered but the receipt can't land (e.g. the voucher expired meanwhile): refund rather than leave it hanging.
+        const reason = e instanceof ChainError ? e.reason : String(e?.message ?? e);
+        this.store.noteError(v.callId, `claim failed: ${reason}`);
+        await this.fail(v.callId, null, `claim failed: ${reason}`);
+      }
+    } else {
+      // Failed: the seller's own signed admission, or the gateway's attestation that the seller never delivered.
+      await this.fail(v.callId, sellerFailureSig, failureReason!);
+    }
     return this.responseFor(this.store.getCall(v.callId)!);
   }
 
-  responseFor(call: CallRow): PaidResponse {
-    const delivered = call.responseStatus === 200 && call.responseBody;
-    const payment: PaymentResponse = {
-      success: !!delivered,
+  /** Refund a pot now: the seller's Failure signature when it gave one, otherwise the gateway's. */
+  private async fail(callId: string, sellerSig: string | null, reason: string) {
+    try {
+      const sig = sellerSig ?? (await signCallAction(this.attester, this.settlement.domain(), 'Failure', callId));
+      this.store.markResolved(callId, await this.settlement.reportFailure(callId, sig));
+    } catch (e: any) {
+      // Left open: the crank refunds it once the voucher expires (Unreported).
+      this.store.noteError(callId, `refund pending: ${e instanceof ChainError ? e.reason : e?.message ?? e} (${reason})`);
+    }
+  }
+
+  // ─── Buyer decisions ──────────────────────────────────────────────────────
+  /** Relay the buyer's signed Confirm (→ pay) or Dispute (→ circuit) to the escrow. */
+  async decide(callId: string, action: 'Confirm' | 'Dispute', sig: unknown): Promise<PaymentResponse> {
+    const call = this.store.getCall(callId);
+    if (!call) throw new HttpError(404, 'unknown callId');
+    if (typeof sig !== 'string' || !/^0x[0-9a-fA-F]{130}$/.test(sig)) throw new HttpError(400, 'sig must be a 65-byte signature');
+    if (!sameAddress(recoverCallActionSigner(this.settlement.domain(), action, callId, sig), call.voucher.buyer)) {
+      throw new HttpError(403, `${action} must be signed by the buyer (${call.voucher.buyer})`);
+    }
+    if (call.state === 'paid' || call.state === 'refunded' || call.state === 'reclaimed') {
+      throw new HttpError(409, `already resolved: ${call.state}${call.resolution ? ` (${call.resolution})` : ''}`, { payment: this.paymentFor(call) });
+    }
+    if (action === 'Dispute' && call.state !== 'claimed') throw new HttpError(409, 'only a claimed delivery can be disputed');
+    if (action === 'Confirm' && call.state !== 'claimed' && call.state !== 'open') throw new HttpError(409, `nothing to confirm (state ${call.state})`);
+    if (action === 'Dispute' && call.disputeUntil && (await this.settlement.chainTime()) > call.disputeUntil) {
+      throw new HttpError(409, 'the dispute window has closed — the seller is being paid');
+    }
+    let ev: ResolvedEvent;
+    try {
+      ev = action === 'Confirm' ? await this.settlement.confirm(callId, sig) : await this.settlement.dispute(callId, sig);
+    } catch (e: any) {
+      const reason = e instanceof ChainError ? e.reason : String(e?.message ?? e);
+      this.store.noteError(callId, `${action.toLowerCase()} failed: ${reason}`);
+      throw new HttpError(409, `${action.toLowerCase()} was refused by the escrow`, { reason });
+    }
+    this.store.markResolved(callId, ev);
+    return this.paymentFor(this.store.getCall(callId)!);
+  }
+
+  callUrl(callId: string, action: 'confirm' | 'dispute') {
+    return `${this.cfg.publicUrl}/v1/calls/${callId}/${action}`;
+  }
+
+  potState(call: CallRow): PotState {
+    switch (call.state) {
+      case 'in_flight':
+        return 'opening';
+      case 'open':
+      case 'claimed':
+      case 'paid':
+      case 'refunded':
+      case 'reclaimed':
+        return call.state;
+      default:
+        return 'error';
+    }
+  }
+
+  paymentFor(call: CallRow): PaymentResponse {
+    const delivered = call.responseStatus === 200 && !!call.responseBody;
+    const a = call.attestation;
+    return {
+      success: delivered,
       callId: call.callId,
       receiptURL: this.receiptApiUrl(call.callId),
       status: delivered ? 'delivered' : 'failed',
-      settlement: 'pending',
+      pot: this.potState(call),
+      resolution: call.resolution,
+      disputeUntil: call.disputeUntil,
+      confirmURL: this.callUrl(call.callId, 'confirm'),
+      disputeURL: this.callUrl(call.callId, 'dispute'),
+      ...(a && a.statusOK ? { responseHash: a.responseHash, deliveredValue: a.deliveredValue, arrival: a.arrival } : {}),
+      txHash: call.settleTx ?? call.claimTx ?? call.openTx,
       expectedVerdict: (call.expectedVerdict ?? 0) as 0 | 1,
       ...(call.failureReason ? { failureReason: call.failureReason } : {}),
     };
-    if (delivered) {
+  }
+
+  responseFor(call: CallRow): PaidResponse {
+    const payment = this.paymentFor(call);
+    if (payment.success) {
       return { status: 200, body: call.responseBody!, contentType: call.responseType ?? 'application/octet-stream', payment };
     }
     const body = JSON.stringify({
       error: 'seller failed to deliver',
       reason: call.failureReason,
-      refund: 'pending — the circuit sees statusOK = 0 and will refund this call at settlement',
+      refund: payment.pot === 'refunded' ? `refunded on-chain (${call.resolution})` : 'pending — the pot refunds when the voucher expires',
       callId: call.callId,
       receiptURL: this.receiptApiUrl(call.callId),
     });
@@ -337,10 +461,11 @@ export class Gateway {
     const inputHex = call.inputHex ?? (a ? bytesToHex(buildInput(call.voucher, a, service.grace)) : null);
     const evaluation = inputHex ? evaluate(service.template, hexToBytes(inputHex)) : null;
     const outcome =
-      call.state === 'paid' ? 'paid' : call.state === 'refunded' ? 'refunded' : call.state === 'reclaimed' ? 'reclaimed' : call.state === 'skipped' ? 'stuck' : 'pending';
+      call.state === 'paid' ? 'paid' : call.state === 'refunded' ? 'refunded' : call.state === 'reclaimed' ? 'reclaimed' : call.state === 'error' ? 'not-charged' : 'pending';
+    const tx = (hash: string | null) => (hash ? { hash, url: this.settlement.txUrl(hash) } : null);
 
     const voucherSigner = recoverVoucherSigner(domain, call.voucher);
-    const sellerSigner = a && a.sellerSig !== '0x' ? recoverSellerSigner(domain, { callId: a.callId, responseHash: a.responseHash, deliveredValue: a.deliveredValue }, a.sellerSig) : null;
+    const sellerSigner = a && a.sellerSig !== '0x' ? recoverSellerSigner(domain, { callId: a.callId, responseHash: a.responseHash, deliveredValue: a.deliveredValue, sentAt: a.sentAt }, a.sellerSig) : null;
     const gatewaySigner = a ? recoverGatewaySigner(domain, a) : null;
     const circuit = this.cfg.circuits[service.template];
 
@@ -376,6 +501,21 @@ export class Gateway {
           }
         : null,
       evaluation: evaluation ? { verdict: evaluation.verdict, clauses: evaluation.clauses, engine: 'clause-reference-model' } : null,
+      pot: {
+        state: this.potState(call),
+        resolution: call.resolution,
+        disputed: call.disputed,
+        disputeUntil: call.disputeUntil,
+        disputeWindow: this.cfg.disputeWindow,
+        expiry: call.voucher.expiry,
+        open: tx(call.openTx),
+        claim: tx(call.claimTx),
+        resolve: tx(call.settleTx),
+        /** On a dispute this is the circuit's on-chain verdict; otherwise no circuit ran. */
+        circuitVerdict: call.disputed ? call.verdict : null,
+        confirmURL: this.callUrl(callId, 'confirm'),
+        disputeURL: this.callUrl(callId, 'dispute'),
+      },
       quote: quote
         ? {
             plaintext: new TextDecoder().decode(quote.plaintext),
@@ -399,12 +539,19 @@ export class Gateway {
         voucher: { signer: voucherSigner, expected: call.voucher.buyer, valid: sameAddress(voucherSigner, call.voucher.buyer) },
         seller: a
           ? a.sellerSig === '0x'
-            ? { signer: null, expected: service.signer, valid: null, note: 'failure path — seller never answered, nothing to sign' }
+            ? {
+                signer: null,
+                expected: service.signer,
+                valid: null,
+                note: call.failureReason
+                  ? `failure path — ${call.failureReason}`
+                  : 'failure path — seller never answered, nothing to sign',
+              }
             : { signer: sellerSigner, expected: service.signer, valid: sameAddress(sellerSigner, service.signer) }
           : null,
         gateway: a ? { signer: gatewaySigner, expected: service.gateway, valid: sameAddress(gatewaySigner, service.gateway) } : null,
       },
-      tx: call.settleTx ? { hash: call.settleTx, url: this.settlement.txUrl(call.settleTx) } : null,
+      tx: tx(call.settleTx),
       skipReason: call.skipReason,
       timestamps: { created: call.createdAt, attested: call.attestedAt, settled: call.settledAt },
       links: { api: this.receiptApiUrl(callId), web: this.receiptWebUrl(callId) },

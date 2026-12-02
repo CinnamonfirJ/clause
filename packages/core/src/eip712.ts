@@ -6,7 +6,9 @@
  * - Voucher: signed by the buyer. Carries the commitment terms (sealedHash, quotedValue,
  *   tolerance, deadline). The gateway cannot change them after signing.
  * - SellerReceipt: signed by the service's registered signer over
- *   {callId, responseHash, deliveredValue} (PRD §5 settleBatch step 2).
+ *   {callId, responseHash, deliveredValue, sentAt} (PRD §5 settleBatch step 2). `sentAt` is the seller's
+ *   own send time; the escrow requires |arrival − sentAt| ≤ MAX_TRANSIT_SKEW, so the gateway alone can no
+ *   longer move a delivery's timing (docs/DECISIONS.md, "Narrowing the gateway trust gap").
  * - GatewayAttestation: signed by the service's registered gateway over arrival + statusOK.
  *   [Implementation decision] The PRD lists a gatewaySig but no step that verifies it.
  *   Without verification, anyone calling the permissionless settleBatch could rewrite
@@ -44,6 +46,7 @@ export const SELLER_RECEIPT_TYPES = {
     { name: 'callId', type: 'bytes32' },
     { name: 'responseHash', type: 'bytes8' },
     { name: 'deliveredValue', type: 'uint32' },
+    { name: 'sentAt', type: 'uint32' },
   ],
 } as const;
 
@@ -52,10 +55,34 @@ export const GATEWAY_ATTESTATION_TYPES = {
     { name: 'callId', type: 'bytes32' },
     { name: 'responseHash', type: 'bytes8' },
     { name: 'deliveredValue', type: 'uint32' },
+    { name: 'sentAt', type: 'uint32' },
     { name: 'arrival', type: 'uint32' },
     { name: 'statusOK', type: 'bool' },
   ],
 } as const;
+
+/**
+ * One-field messages over a callId (ClauseEscrow pot flow):
+ * - Failure: the seller admits it failed (or, before any claim, the gateway attests the seller never answered) → refund
+ * - Confirm: the buyer accepts the delivery → pay now
+ * - Dispute: the buyer contests the seller's claimed success → the circuit decides
+ */
+export type CallAction = 'Failure' | 'Confirm' | 'Dispute';
+export const CALL_ACTIONS: CallAction[] = ['Failure', 'Confirm', 'Dispute'];
+const callActionTypes = (kind: CallAction) => ({ [kind]: [{ name: 'callId', type: 'bytes32' }] });
+
+export async function signCallAction(signer: Pick<Wallet, 'signTypedData'>, domain: TypedDataDomain, kind: CallAction, callId: string): Promise<string> {
+  return signer.signTypedData(domain, callActionTypes(kind), { callId });
+}
+
+export function recoverCallActionSigner(domain: TypedDataDomain, kind: CallAction, callId: string, sig: string): string | null {
+  if (!sig || sig === '0x') return null;
+  try {
+    return getAddress(verifyTypedData(domain, callActionTypes(kind), { callId }, sig));
+  } catch {
+    return null;
+  }
+}
 
 /** Voucher terms as JSON-safe values (bigints as decimal strings). */
 export interface VoucherData {
@@ -80,12 +107,24 @@ export interface SellerReceiptData {
   callId: string;
   responseHash: string;
   deliveredValue: number;
+  /** Seller's send time (unix seconds), signed. */
+  sentAt: number;
+}
+
+/** Mirror of ClauseEscrow.MAX_TRANSIT_SKEW (seconds). */
+export const MAX_TRANSIT_SKEW = 3;
+
+/** True when the gateway's arrival sits within MAX_TRANSIT_SKEW of the seller-signed send time. */
+export function withinTransit(sentAt: number, arrival: number): boolean {
+  return Math.abs(arrival - sentAt) <= MAX_TRANSIT_SKEW;
 }
 
 export interface AttestationData {
   callId: string;
   responseHash: string;
   deliveredValue: number;
+  /** Seller-signed send time; 0 on the failure path. */
+  sentAt: number;
   arrival: number;
   statusOK: boolean;
   /** Empty ("0x") on the failure path: seller unreachable, gateway attests statusOK = false. */
@@ -117,7 +156,7 @@ export async function signVoucher(signer: TypedSigner, domain: TypedDataDomain, 
 }
 
 export async function signSellerReceipt(signer: TypedSigner, domain: TypedDataDomain, r: SellerReceiptData): Promise<string> {
-  return signer.signTypedData(domain, SELLER_RECEIPT_TYPES as any, r);
+  return signer.signTypedData(domain, SELLER_RECEIPT_TYPES as any, sellerReceiptMessage(r));
 }
 
 export async function signGatewayAttestation(
@@ -125,7 +164,23 @@ export async function signGatewayAttestation(
   domain: TypedDataDomain,
   a: Omit<AttestationData, 'sellerSig' | 'gatewaySig'>,
 ): Promise<string> {
-  return signer.signTypedData(domain, GATEWAY_ATTESTATION_TYPES as any, a);
+  return signer.signTypedData(domain, GATEWAY_ATTESTATION_TYPES as any, gatewayMessage(a));
+}
+
+/** Exactly the signed fields (extra keys such as signatures are dropped). Missing sentAt (pre-upgrade rows) reads as 0. */
+export function sellerReceiptMessage(r: SellerReceiptData) {
+  return { callId: r.callId, responseHash: r.responseHash, deliveredValue: r.deliveredValue, sentAt: r.sentAt ?? 0 };
+}
+
+export function gatewayMessage(a: Omit<AttestationData, 'sellerSig' | 'gatewaySig'>) {
+  return {
+    callId: a.callId,
+    responseHash: a.responseHash,
+    deliveredValue: a.deliveredValue,
+    sentAt: a.sentAt ?? 0,
+    arrival: a.arrival,
+    statusOK: a.statusOK,
+  };
 }
 
 function safeRecover(fn: () => string): string | null {
@@ -142,12 +197,11 @@ export function recoverVoucherSigner(domain: TypedDataDomain, v: SignedVoucher):
 
 export function recoverSellerSigner(domain: TypedDataDomain, r: SellerReceiptData, sig: string): string | null {
   if (!sig || sig === '0x') return null;
-  return safeRecover(() => verifyTypedData(domain, SELLER_RECEIPT_TYPES as any, r, sig));
+  return safeRecover(() => verifyTypedData(domain, SELLER_RECEIPT_TYPES as any, sellerReceiptMessage(r), sig));
 }
 
 export function recoverGatewaySigner(domain: TypedDataDomain, a: AttestationData): string | null {
-  const { sellerSig: _s, gatewaySig, ...msg } = a;
-  return safeRecover(() => verifyTypedData(domain, GATEWAY_ATTESTATION_TYPES as any, msg, gatewaySig));
+  return safeRecover(() => verifyTypedData(domain, GATEWAY_ATTESTATION_TYPES as any, gatewayMessage(a), a.gatewaySig));
 }
 
 export function voucherDigest(domain: TypedDataDomain, v: VoucherData): string {

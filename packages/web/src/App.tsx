@@ -56,7 +56,7 @@ export function App() {
         <div className="shell">
           <a className="brand" href="#/" aria-label="Clause home">
             <span className="brand-mark" aria-hidden>§</span>
-            CLAUSE
+            <span className="brand-name">Clause</span>
           </a>
           <nav className="nav" aria-label="Primary">
             {NAV.map((n) => (
@@ -80,10 +80,15 @@ export function App() {
         </div>
       )}
       <main id="main">
-        <div className="shell">{page}</div>
+        <div className={`shell${section === '/' ? '' : ' page-enter'}`} key={section}>
+          {page}
+        </div>
       </main>
       <footer className="footer">
         <div className="shell spread">
+          <span className={`status${config.error ? ' down' : ''}`}>
+            <span className="dot" /> {config.error ? 'Gateway unreachable' : cfg ? 'Gateway online' : 'Connecting…'}
+          </span>
           <span>
             Clause · a refund layer for x402 machine payments
             {cfg && (

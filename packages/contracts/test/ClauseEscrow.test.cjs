@@ -150,6 +150,47 @@ describe('ClauseEscrow', function () {
       expect(await skipReasonOf(await escrow.settleBatch([voucher], [att]), escrow)).to.equal(SKIP.BadFailureAttestation);
     });
 
+    it('gateway alone cannot move arrival outside the seller-signed send time window', async () => {
+      const { escrow } = ctx;
+      const t = await now();
+      const sentAt = t - 20;
+      // A late seller (sent at t − 20 against a deadline it missed) cannot be made "on time" by a gateway
+      // that backdates arrival: arrival must sit within ±MAX_TRANSIT_SKEW of what the seller signed.
+      const { voucher: late } = await makeVoucher(ctx);
+      const backdated = await makeAttestation(ctx, late, { sentAt, arrival: sentAt + 4 });
+      expect(await skipReasonOf(await escrow.settleBatch([late], [backdated]), escrow)).to.equal(SKIP.ArrivalOutOfBounds);
+      // Inflating arrival past the window (to force a refund on an on-time seller) is rejected the same way.
+      const { voucher: onTime } = await makeVoucher(ctx);
+      const inflated = await makeAttestation(ctx, onTime, { sentAt: t, arrival: t + 60 });
+      expect(await skipReasonOf(await escrow.settleBatch([onTime], [inflated]), escrow)).to.equal(SKIP.ArrivalOutOfBounds);
+    });
+
+    it('arrival within ±MAX_TRANSIT_SKEW of sentAt settles (transit and clock skew)', async () => {
+      const { escrow } = ctx;
+      expect(await escrow.MAX_TRANSIT_SKEW()).to.equal(3n);
+      const t = await now();
+      const { voucher: a } = await makeVoucher(ctx);
+      await expect(escrow.settleBatch([a], [await makeAttestation(ctx, a, { sentAt: t - 3, arrival: t })])).to.emit(escrow, 'Paid');
+      const { voucher: b } = await makeVoucher(ctx);
+      // Seller clock 3 s ahead of the gateway's: still accepted.
+      await expect(escrow.settleBatch([b], [await makeAttestation(ctx, b, { sentAt: t + 3, arrival: t })])).to.emit(escrow, 'Paid');
+    });
+
+    it('the gateway cannot swap in a different send time (seller signature binds sentAt)', async () => {
+      const { escrow } = ctx;
+      const { voucher } = await makeVoucher(ctx);
+      const real = await makeAttestation(ctx, voucher);
+      const resigned = await makeAttestation(ctx, voucher, { sentAt: real.sentAt - 2, arrival: real.arrival, sellerSig: real.sellerSig });
+      expect(await skipReasonOf(await escrow.settleBatch([voucher], [resigned]), escrow)).to.equal(SKIP.BadSellerSig);
+    });
+
+    it('failure attestation must carry sentAt = 0', async () => {
+      const { escrow } = ctx;
+      const { voucher } = await makeVoucher(ctx);
+      const att = await makeFailureAttestation(ctx, voucher, { sentAt: await now() });
+      expect(await skipReasonOf(await escrow.settleBatch([voucher], [att]), escrow)).to.equal(SKIP.BadFailureAttestation);
+    });
+
     it('a voucher signed by someone other than the buyer is rejected', async () => {
       const { escrow, other } = ctx;
       const { voucher } = await makeVoucher(ctx, { signer: other });

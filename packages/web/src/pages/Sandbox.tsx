@@ -21,14 +21,15 @@ interface Row {
   expectedVerdict?: number;
 }
 
-type Fault = 'none' | 'late' | 'drift' | 'tamper' | 'error';
+type Fault = 'none' | 'late' | 'drift' | 'tamper' | 'error' | 'skew';
 
 const FAULT_LABEL: Record<Fault, string> = {
   none: 'Healthy',
   late: 'Answers late (past deadline + grace)',
   drift: 'Drifts outside tolerance (Template B)',
   tamper: 'Sends different bytes than sealed (Template E)',
-  error: 'Returns HTTP 503',
+  error: 'Admits failure (signed) → instant refund',
+  skew: 'Signs a false send time (30 s early)',
 };
 
 function loadAgent(): Wallet {
@@ -61,7 +62,7 @@ export function Sandbox() {
   const session = useMemo(() => `sbx-${agent.address.slice(2, 12).toLowerCase()}`, [agent]);
   const account = useApi<Account>(`/v1/accounts/${agent.address}`, { pollMs: 2500 });
   const [serviceKey, setServiceKey] = useState<'fxLive' | 'fxSealed'>('fxLive');
-  const [pair, setPair] = useState('EURUSD');
+  const [pair, setPair] = useState('USDNGN');
   const [autoKill, setAutoKill] = useState(true);
   const [rows, setRows] = useState<Row[]>([]);
   const [killedAt, setKilledAt] = useState<number | null>(null);
@@ -276,7 +277,7 @@ export function Sandbox() {
                   <label className="field">
                     <span>Pair</span>
                     <select value={pair} onChange={(e) => setPair(e.target.value)} disabled={running}>
-                      {['EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD', 'USDCHF'].map((p) => (
+                      {['USDNGN', 'EURUSD', 'GBPUSD', 'USDJPY', 'EURNGN', 'GBPNGN', 'USDKES', 'USDGHS', 'USDZAR', 'USDCAD'].map((p) => (
                         <option key={p}>{p}</option>
                       ))}
                     </select>
@@ -425,7 +426,7 @@ export function Sandbox() {
           )}
           {rows.length > 0 && (
             <div className="card-pad tiny muted" style={{ borderTop: '1px solid var(--rule)' }}>
-              The crank settles every {Math.round((cfg?.crankIntervalMs ?? 2000) / 1000)}s. Verdicts:{' '}
+              The agent checks each delivery and confirms (paid now) or disputes (circuit decides). Disputes:{' '}
               {cfg?.verdictSource ?? '…'}.
             </div>
           )}

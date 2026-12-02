@@ -77,7 +77,7 @@ Frontend: static Vite/React build (hash routing, relative assets) → DeWEB / Ta
 | Circuit | the verdict | No — sealed, public, replayable |
 | Escrow | custody, routing | No — no owner, no admin path |
 | Seller signature | response hash + delivered value | No — gateway cannot forge |
-| Gateway | arrival time, statusOK | **Yes — the one remaining gap.** Roadmap: TLS attestation |
+| Gateway | arrival time, statusOK | **Partly — the one remaining gap.** Arrival must sit within ±3 s of the seller-signed send time, so the gateway alone can't make a late delivery look on time. It can still claim a failure (which only refunds the buyer). Roadmap: TLS attestation ([D22](docs/DECISIONS.md)) |
 | Buyer voucher | commitment terms | No — gateway cannot swap terms |
 
 **x402 honesty.** Standard 402 → signed payload → response flow, `exact`-shaped requirement + `clause` extension, but settlement is deferred to batch adjudication. This is a disclosed deviation; Clause does not claim full x402 spec compliance.
@@ -99,8 +99,12 @@ Design decisions and the two security corrections to the PRD (gateway signature 
 | Chain e2e | `npm run test:e2e:chain` |
 | Regenerate vectors | `npm run vectors` |
 | Cross-check a processor | see [TAPE-X-INTEGRATION §7](docs/TAPE-X-INTEGRATION.md#7-replacing-the-mocks-with-the-real-implementation) |
+| Reference netlists (JSON + Verilog) | `npm run netlists` → `packages/core/netlists/` |
+| Deployment preflight (read-only) | `npm run preflight -- deploy` then `npm run preflight -- gateway` |
 
 ### Deploying
+
+Full checklist: **[docs/DEPLOY.md](docs/DEPLOY.md)**. Short version:
 
 1. Partner supplies `PROCESSOR_ADDRESS`, `CIRCUIT_ID_E`, `CIRCUIT_ID_B`; run `verify-processor.cjs` until it reports 0 mismatches.
 2. `packages/contracts`: `npx hardhat run scripts/deploy.cjs --network xlayer` with `DEPLOYER_PRIVATE_KEY`, `TOKEN_ADDRESS`, `TREASURY_ADDRESS`, `REGISTER_DEMO_SERVICES=true`, `GATEWAY_ADDRESS`, `SELLER_SIGNER`, `SELLER_PAYEE`. The script refuses a DEV MOCK processor on public chains.
@@ -127,16 +131,16 @@ Design decisions and the two security corrections to the PRD (gateway signature 
 
 **Executed (all passing at time of writing):**
 
-- `packages/core` — 12 tests: layout, codec round-trip, all 8 PRD mandatory vectors, ignored-byte ranges, overflow, EIP-712 recover/bind, plaintext-quote checks.
-- `packages/contracts` — 30 tests: verdict routing, trust-boundary attacks (term swap, hash forgery, arrival rewrite, missing seller sig, malformed failure attestation, wrong signer), step 3/4 rejections, delayed withdraw, reclaim, immutability, **I1–I5 randomized invariants (150 ops)**, **10,008 vectors reference == processor via `previewVerdict`**. Measured: `settleBatch(10)` = 655,815 gas (65,581/call) **with the DEV MOCK processor** — the real eval cost is partner-measured.
-- `packages/gateway` — 16 tests: real HTTP gateway + real demo seller: 402 shape, happy path, session kill → refund, global kill (nothing charged), tamper → refund (E), drift → refund (B), unfunded agent refused, idempotent voucher replay, swapped terms rejected, buyer rejects bad seal, timeout reclaim, rule tester, stats/badge, registration validation + SSRF block, ABI sync.
+- `packages/core` — 19 tests: layout, codec round-trip, all 8 PRD mandatory vectors, ignored-byte ranges, overflow, EIP-712 recover/bind (incl. seller send time), plaintext-quote checks, **reference NAND netlists == reference model on all 10,008 vectors + 40,000 random inputs**, Verilog export round-trip.
+- `packages/contracts` — 34 tests: verdict routing, trust-boundary attacks (term swap, hash forgery, arrival rewrite, missing seller sig, malformed failure attestation, wrong signer, **arrival outside the seller-signed send-time window, swapped send time**), step 3/4 rejections, delayed withdraw, reclaim, immutability, **I1–I5 randomized invariants (150 ops)**, **10,008 vectors reference == processor via `previewVerdict`**. Measured: `settleBatch(10)` = 661,820 gas (66,182/call) **with the DEV MOCK processor** — the real eval cost is partner-measured.
+- `packages/gateway` — 18 tests: real HTTP gateway + real demo seller: 402 shape, happy path, session kill → refund, global kill (nothing charged), tamper → refund (E), drift → refund (B), **false seller send time → refund, healthy send time within window**, unfunded agent refused, idempotent voucher replay, swapped terms rejected, buyer rejects bad seal, timeout reclaim, rule tester (gate-level netlist engine), stats/badge, registration validation + SSRF block, ABI sync.
 - Chain e2e — hardhat node + deployed escrow + gateway in chain mode: 3 paid + 1 killed call settle in one tx; on-chain `callStatus`, balances and `previewVerdict` agreement asserted.
 - Browser — full judge path (landing → sandbox → kill → receipt → rule tester) in ~25 s; 375 px layout with no horizontal scroll.
 
 **Limitations / not done:**
 
 - No taped-out circuit, no real processor ABI, no X Layer deployment (partner-owned). Mainnet evidence in `SUBMISSION.md` is empty on purpose.
-- The gateway is trusted for `arrival` and `statusOK` (PRD §8 — the one remaining gap).
+- The gateway is still trusted for `statusOK` and, within ±3 s of the seller's signed send time, for `arrival` (PRD §8 — the one remaining gap, narrowed by [D22](docs/DECISIONS.md)). Sellers need an NTP-synced clock.
 - PRD §10 optimistic-settlement fallback is not implemented (conditional on partner gas numbers).
 - Delayed withdraw has no UI (contract only; not one of the 5 screens).
 - Seller console in chain mode needs a browser wallet; it's tested at the API level, not with a real wallet.

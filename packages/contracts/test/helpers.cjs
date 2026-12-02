@@ -1,4 +1,5 @@
 const { ethers } = require('hardhat');
+const { registerNetlists } = require('../scripts/netlist-lib.cjs');
 
 const VOUCHER_TYPES = {
   Voucher: [
@@ -20,6 +21,7 @@ const SELLER_TYPES = {
     { name: 'callId', type: 'bytes32' },
     { name: 'responseHash', type: 'bytes8' },
     { name: 'deliveredValue', type: 'uint32' },
+    { name: 'sentAt', type: 'uint32' },
   ],
 };
 const GATEWAY_TYPES = {
@@ -27,6 +29,7 @@ const GATEWAY_TYPES = {
     { name: 'callId', type: 'bytes32' },
     { name: 'responseHash', type: 'bytes8' },
     { name: 'deliveredValue', type: 'uint32' },
+    { name: 'sentAt', type: 'uint32' },
     { name: 'arrival', type: 'uint32' },
     { name: 'statusOK', type: 'bool' },
   ],
@@ -48,30 +51,43 @@ const SKIP = {
   CallIdMismatch: 12,
   BadFailureAttestation: 13,
   VoucherLifetimeTooLong: 14,
+  ArrivalOutOfBounds: 15,
 };
 
 const PRICE = 10_000n; // 0.01 at 6 decimals
 const FEE_BPS = 100;
 const GRACE = 5;
+const DISPUTE_WINDOW = 60;
 
 async function now() {
   return (await ethers.provider.getBlock('latest')).timestamp;
 }
 
-async function deployFixture() {
+/**
+ * opts.netlist = true: services 1 (E) and 2 (B) run on NetlistProcessor with the Clause NAND netlists
+ * (the real gate-by-gate circuit). Default: the DEV MOCK behavioural processor.
+ */
+async function deployFixture(opts = {}) {
   const [deployer, treasury, gateway, seller, payee, buyer, other] = await ethers.getSigners();
   const usd = await (await ethers.getContractFactory('MockUSD')).deploy();
-  const proc = await (await ethers.getContractFactory('MockRuleProcessor')).deploy();
-  const escrow = await (await ethers.getContractFactory('ClauseEscrow')).deploy(treasury.address, FEE_BPS);
-  await escrow.registerService(proc, 1, payee, seller, gateway, usd, PRICE, GRACE); // 1 = E
-  await escrow.registerService(proc, 2, payee, seller, gateway, usd, PRICE, GRACE); // 2 = B
+  let proc;
+  let circuits = { E: 1n, B: 2n };
+  if (opts.netlist) {
+    proc = await (await ethers.getContractFactory('NetlistProcessor')).deploy();
+    circuits = await registerNetlists(proc);
+  } else {
+    proc = await (await ethers.getContractFactory('MockRuleProcessor')).deploy();
+  }
+  const escrow = await (await ethers.getContractFactory('ClauseEscrow')).deploy(treasury.address, FEE_BPS, opts.disputeWindow ?? DISPUTE_WINDOW);
+  await escrow.registerService(proc, circuits.E, payee, seller, gateway, usd, PRICE, GRACE); // 1 = E
+  await escrow.registerService(proc, circuits.B, payee, seller, gateway, usd, PRICE, GRACE); // 2 = B
   await escrow.registerService(proc, 99, payee, seller, gateway, usd, PRICE, GRACE); // 3 = unknown circuit
   await usd.mint(buyer.address, 10_000_000n);
   await usd.connect(buyer).approve(escrow, ethers.MaxUint256);
   await escrow.connect(buyer).deposit(usd, 1_000_000n);
   const { chainId } = await ethers.provider.getNetwork();
   const domain = { name: 'ClauseEscrow', version: '1', chainId, verifyingContract: await escrow.getAddress() };
-  return { deployer, treasury, gateway, seller, payee, buyer, other, usd, proc, escrow, domain };
+  return { deployer, treasury, gateway, seller, payee, buyer, other, usd, proc, escrow, domain, circuits };
 }
 
 function hash8(bytes) {
@@ -112,6 +128,8 @@ async function makeAttestation(ctx, voucher, overrides = {}) {
     statusOK: true,
     ...overrides,
   };
+  // By default the seller sent at the moment the gateway recorded arrival.
+  if (a.sentAt === undefined) a.sentAt = a.arrival;
   const sellerSigner = overrides.sellerSigner || ctx.seller;
   const gatewaySigner = overrides.gatewaySigner || ctx.gateway;
   delete a.sellerSigner;
@@ -123,6 +141,7 @@ async function makeAttestation(ctx, voucher, overrides = {}) {
           callId: a.callId,
           responseHash: a.responseHash,
           deliveredValue: a.deliveredValue,
+          sentAt: a.sentAt,
         });
   const gatewaySig =
     overrides.gatewaySig !== undefined
@@ -131,10 +150,20 @@ async function makeAttestation(ctx, voucher, overrides = {}) {
           callId: a.callId,
           responseHash: a.responseHash,
           deliveredValue: a.deliveredValue,
+          sentAt: a.sentAt,
           arrival: a.arrival,
           statusOK: a.statusOK,
         });
-  return { callId: a.callId, responseHash: a.responseHash, deliveredValue: a.deliveredValue, arrival: a.arrival, statusOK: a.statusOK, sellerSig, gatewaySig };
+  return {
+    callId: a.callId,
+    responseHash: a.responseHash,
+    deliveredValue: a.deliveredValue,
+    sentAt: a.sentAt,
+    arrival: a.arrival,
+    statusOK: a.statusOK,
+    sellerSig,
+    gatewaySig,
+  };
 }
 
 /** Failure-path attestation: seller unreachable → no seller signature, zeroed delivery fields. */
@@ -142,6 +171,7 @@ async function makeFailureAttestation(ctx, voucher, overrides = {}) {
   return makeAttestation(ctx, voucher, {
     responseHash: '0x0000000000000000',
     deliveredValue: 0,
+    sentAt: 0,
     statusOK: false,
     sellerSig: '0x',
     ...overrides,
@@ -155,7 +185,14 @@ function expectedInput(voucher, att, grace = GRACE) {
   );
 }
 
+/** Signs Failure / Confirm / Dispute {callId}. */
+async function signCall(ctx, signer, kind, callId) {
+  return signer.signTypedData(ctx.domain, { [kind]: [{ name: 'callId', type: 'bytes32' }] }, { callId });
+}
+
 module.exports = {
+  signCall,
+  DISPUTE_WINDOW,
   VOUCHER_TYPES,
   SELLER_TYPES,
   GATEWAY_TYPES,

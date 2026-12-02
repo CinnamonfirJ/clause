@@ -1,56 +1,60 @@
 import type { TypedDataDomain } from 'ethers';
-import type { CallRow, ServiceRow } from '../db.js';
+import type { AttestationData, Resolution, SignedVoucher } from '@clause/core';
+import type { ServiceRow } from '../db.js';
 
-export interface SettleItem {
-  call: CallRow;
-  service: ServiceRow;
+export interface TxResult {
+  txHash: string;
 }
 
-export type SettleOutcome =
-  | { callId: string; kind: 'settled'; verdict: 0 | 1; inputHex: string; txHash: string | null }
-  | { callId: string; kind: 'skipped'; reason: string; txHash: string | null };
+export interface ResolvedEvent {
+  callId: string;
+  resolution: Resolution;
+  txHash: string;
+  /** Present when the circuit decided (a dispute). */
+  verdict?: 0 | 1;
+  inputHex?: string;
+}
 
-export interface ReclaimResult {
-  ok: boolean;
-  txHash: string | null;
-  error?: string;
-  /** The call already has a terminal on-chain status (e.g. settled by someone else). */
-  alreadyResolved?: { status: number };
+export interface PotView {
+  status: number;
+  buyer: string;
+  amount: bigint;
+  disputeUntil: number;
+  expiry: number;
 }
 
 /**
- * Where funds live and who produces the verdict.
- * - SimulatedSettlement: SQLite ledger mirroring ClauseEscrow + Clause reference model. Wallet-free, no chain.
- * - ChainSettlement: the deployed ClauseEscrow; verdicts come from its configured processor
- *   (partner's TapeOut processor on X Layer, or the DEV MOCK on a local hardhat node).
+ * The escrow the gateway drives. Each paid call is a pot:
+ *   open (lock) → claim (seller Success) | reportFailure (seller/gateway Failed → refund)
+ *   → confirm (buyer → pay) | dispute (buyer → circuit) | finalize (window over → pay; never reported → refund)
  */
 export interface Settlement {
-  readonly mode: 'simulated' | 'chain';
-  /** Human-readable description of what produces verdicts. */
+  readonly mode: 'chain';
+  /** What produces dispute verdicts. */
   readonly verdictSource: string;
   domain(): TypedDataDomain;
   balanceOf(account: string, token: string): Promise<bigint>;
   pendingWithdrawal(account: string, token: string): Promise<{ amount: bigint; requestedAt: number }>;
-  settleBatch(items: SettleItem[]): Promise<SettleOutcome[]>;
-  reclaim(call: CallRow, service: ServiceRow): Promise<ReclaimResult>;
+  open(v: SignedVoucher): Promise<TxResult>;
+  claim(a: AttestationData): Promise<TxResult & { disputeUntil: number }>;
+  reportFailure(callId: string, sig: string): Promise<ResolvedEvent>;
+  confirm(callId: string, sig: string): Promise<ResolvedEvent>;
+  dispute(callId: string, sig: string): Promise<ResolvedEvent>;
+  finalizeMany(callIds: string[]): Promise<ResolvedEvent[]>;
+  /** Resolutions recorded on-chain in (fromBlock, latest] — catches anyone acting on the escrow directly. */
+  resolvedSince(fromBlock: number): Promise<{ events: ResolvedEvent[]; toBlock: number }>;
+  pot(callId: string): Promise<PotView>;
   preview(service: ServiceRow, input: Uint8Array): Promise<0 | 1>;
-  /** Demo faucet: credit `account` with demo funds in the escrow. */
+  /** Demo faucet: credit `account` with test funds in the escrow. */
   fund(account: string, amount: bigint): Promise<{ txHash: string | null }>;
-  callStatus(callId: string): Promise<number>;
+  blockNumber(): Promise<number>;
+  /** Current chain time (block timestamp). */
+  chainTime(): Promise<number>;
   txUrl(hash: string | null): string | null;
 }
 
-/** Skip reasons that will never succeed on retry. */
-export const TERMINAL_SKIPS = new Set([
-  'bad-voucher-sig',
-  'bad-seller-sig',
-  'bad-gateway-sig',
-  'call-already-resolved',
-  'voucher-expired',
-  'max-amount-below-price',
-  'issued-after-withdraw-request',
-  'unknown-service',
-  'callid-mismatch',
-  'bad-failure-attestation',
-  'voucher-lifetime-too-long',
-]);
+export class ChainError extends Error {
+  constructor(message: string, readonly reason: string) {
+    super(message);
+  }
+}

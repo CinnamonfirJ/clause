@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Interface } from 'ethers';
-import { CLAUSE_ESCROW_ABI, SKIP_REASONS } from '@clause/core';
+import { CLAUSE_ESCROW_ABI, RESOLUTIONS, SKIP_REASONS } from '@clause/core';
 import { REPO_ROOT } from '../src/config.ts';
 
 const ARTIFACT = join(REPO_ROOT, 'packages/contracts/artifacts/contracts/ClauseEscrow.sol/ClauseEscrow.json');
@@ -30,4 +30,12 @@ test('SKIP_REASONS mirrors the SkipReason enum order', { skip: !existsSync(ARTIF
   const names = body.split(',').map((s) => s.trim()).filter(Boolean);
   const kebab = names.map((n) => n.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase().replace('call-id', 'callid'));
   assert.deepEqual(kebab, [...SKIP_REASONS]);
+});
+
+test('RESOLUTIONS mirrors the Resolution enum order', { skip: !existsSync(ARTIFACT) && 'compile contracts first' }, () => {
+  const src = readFileSync(join(REPO_ROOT, 'packages/contracts/contracts/ClauseEscrow.sol'), 'utf8');
+  const body = src.match(/enum Resolution \{([\s\S]*?)\}/)![1].replace(/\/\/.*$/gm, '');
+  const names = body.split(',').map((s) => s.trim()).filter(Boolean);
+  const kebab = names.map((n) => n.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase());
+  assert.deepEqual(kebab, [...RESOLUTIONS]);
 });

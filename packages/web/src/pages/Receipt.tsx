@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { hexToBytes } from '@clause/core';
+import { hexToBytes, MAX_TRANSIT_SKEW } from '@clause/core';
 import { useApi } from '../lib/hooks';
 import { GATEWAY, type Receipt, type SigCheck } from '../lib/api';
 import { formatAmount, short, time } from '../lib/format';
@@ -227,6 +227,23 @@ export function ReceiptPage({ callId }: { callId: string }) {
             </table>
           </div>
           {data.signatures.seller?.note && <p className="tiny muted" style={{ marginTop: 8 }}>Seller: {data.signatures.seller.note}.</p>}
+          {data.attestation && data.attestation.sellerSig !== '0x' && data.attestation.sentAt ? (
+            <div className="notice" style={{ marginTop: 12 }}>
+              <div className="spread small">
+                <b>Timing check</b>
+                {Math.abs(data.attestation.arrival - data.attestation.sentAt) <= MAX_TRANSIT_SKEW ? (
+                  <span className="pill pay">within ±{MAX_TRANSIT_SKEW} s</span>
+                ) : (
+                  <span className="pill refund">out of bounds</span>
+                )}
+              </div>
+              <p className="tiny" style={{ marginTop: 6 }}>
+                Seller signed send time <span className="mono">{time(data.attestation.sentAt)}</span>, gateway signed arrival{' '}
+                <span className="mono">{time(data.attestation.arrival)}</span> ({data.attestation.arrival - data.attestation.sentAt} s). The escrow only
+                settles when the two agree within ±{MAX_TRANSIT_SKEW} s, so the gateway alone can't make a late delivery look on time.
+              </p>
+            </div>
+          ) : null}
           <p className="tiny muted" style={{ marginTop: 8 }}>
             <a href={`${GATEWAY}/v1/receipts/${data.callId}`} target="_blank" rel="noreferrer">
               Raw receipt JSON ↗

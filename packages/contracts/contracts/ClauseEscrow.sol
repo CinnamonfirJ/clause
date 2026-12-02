@@ -8,10 +8,21 @@ import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {IClauseProcessor} from "./interfaces/IClauseProcessor.sol";
 
-/// @title ClauseEscrow — a refund layer for x402 machine payments.
+/// @title ClauseEscrow — a smart, temporary escrow for x402 machine payments.
 /// @notice No owner. No upgradeability. No pause. No admin withdrawal.
-///         The contract routes on the chip's output; it holds no rules of its own.
-///         Funds move only via verdict, reclaim, or the buyer/payee's own delayed withdraw.
+///         The contract routes on the circuit's output; it holds no rules of its own.
+///
+///         Pot flow (one paid call):
+///           1. open      the buyer's signed voucher locks the price in a pot for this call
+///           2. terms     the voucher commits to them (sealed quote, value, tolerance, deadline)
+///           3. receipt   the seller signs Success (claim) or Failed (reportFailure)
+///           4. decision  Failed by the seller        → instant refund
+///                        buyer confirms              → instant pay
+///                        buyer disputes a Success    → the circuit evaluates the signed receipt
+///                                                      against the terms: 0 refunds, 1 pays
+///                        buyer silent                → seller paid when the dispute window ends
+///                        nobody reports before expiry → refund
+///         Funds move only via these decisions, settleBatch verdicts, reclaim, or a delayed withdraw.
 contract ClauseEscrow is EIP712, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
@@ -23,14 +34,24 @@ contract ClauseEscrow is EIP712, ReentrancyGuard {
     uint32 public constant MAX_VOUCHER_LIFETIME = 10 minutes;
     uint16 public constant MAX_FEE_BPS = 1_000;
     uint256 public constant INPUT_LENGTH = 41;
+    /// @notice Max |arrival − sentAt| in seconds. `sentAt` is signed by the seller, `arrival` by the gateway,
+    ///         so the gateway alone can no longer move a delivery's time by more than this window.
+    ///         Covers network transit plus clock skew between the two parties (sellers should run NTP).
+    uint32 public constant MAX_TRANSIT_SKEW = 3;
 
     bytes32 public constant VOUCHER_TYPEHASH = keccak256(
         "Voucher(bytes32 callId,address buyer,uint256 serviceId,uint64 nonce,uint96 maxAmount,bytes8 sealedHash,uint32 quotedValue,uint32 tolerance,uint32 issuedAt,uint32 deadline,uint32 expiry)"
     );
     bytes32 public constant SELLER_RECEIPT_TYPEHASH =
-        keccak256("SellerReceipt(bytes32 callId,bytes8 responseHash,uint32 deliveredValue)");
+        keccak256("SellerReceipt(bytes32 callId,bytes8 responseHash,uint32 deliveredValue,uint32 sentAt)");
+    /// @notice Signed by the seller (admits it failed) or, before any claim, by the gateway (seller unreachable).
+    bytes32 public constant FAILURE_TYPEHASH = keccak256("Failure(bytes32 callId)");
+    /// @notice Signed by the buyer: the delivery was good, pay now.
+    bytes32 public constant CONFIRM_TYPEHASH = keccak256("Confirm(bytes32 callId)");
+    /// @notice Signed by the buyer: the seller's claimed success breaks the terms, let the circuit decide.
+    bytes32 public constant DISPUTE_TYPEHASH = keccak256("Dispute(bytes32 callId)");
     bytes32 public constant GATEWAY_ATTESTATION_TYPEHASH = keccak256(
-        "GatewayAttestation(bytes32 callId,bytes8 responseHash,uint32 deliveredValue,uint32 arrival,bool statusOK)"
+        "GatewayAttestation(bytes32 callId,bytes8 responseHash,uint32 deliveredValue,uint32 sentAt,uint32 arrival,bool statusOK)"
     );
 
     // ─── Types ────────────────────────────────────────────────────────────────
@@ -38,7 +59,37 @@ contract ClauseEscrow is EIP712, ReentrancyGuard {
         Unused,
         Paid,
         Refunded,
-        Reclaimed
+        Reclaimed,
+        Open, // price locked in a pot, waiting for the seller's receipt
+        Claimed // seller signed Success; the buyer may confirm or dispute until disputeUntil
+    }
+
+    /// @dev Mirrored in packages/core/src/escrow-abi.ts (RESOLUTIONS).
+    enum Resolution {
+        None,
+        SellerFailed, // seller signed Failed → refund
+        GatewayFailed, // seller never answered, gateway attested the failure → refund
+        BuyerConfirmed, // buyer confirmed → pay
+        DisputeRefunded, // buyer disputed, circuit verdict 0 → refund
+        DisputeRejected, // buyer disputed, circuit verdict 1 → pay
+        WindowElapsed, // buyer silent through the dispute window → pay
+        Unreported // no receipt before the voucher expired → refund
+    }
+
+    /// @notice One call's locked payment and, once the seller claims success, its signed receipt.
+    struct Pot {
+        address buyer;
+        uint96 amount;
+        uint256 serviceId;
+        bytes8 sealedHash; // terms (buyer voucher)
+        uint32 quotedValue;
+        uint32 tolerance;
+        uint32 deadline;
+        uint32 expiry; // the seller must report by this time
+        bytes8 responseHash; // receipt (seller-signed)
+        uint32 deliveredValue;
+        uint32 arrival; // gateway-attested, within MAX_TRANSIT_SKEW of the seller's signed send time
+        uint32 disputeUntil;
     }
 
     /// @dev Mirrored in packages/core/src/escrow-abi.ts (SKIP_REASONS).
@@ -57,7 +108,8 @@ contract ClauseEscrow is EIP712, ReentrancyGuard {
         ProcessorCallFailed,
         CallIdMismatch,
         BadFailureAttestation,
-        VoucherLifetimeTooLong
+        VoucherLifetimeTooLong,
+        ArrivalOutOfBounds
     }
 
     /// @notice All fields immutable after registration.
@@ -95,6 +147,7 @@ contract ClauseEscrow is EIP712, ReentrancyGuard {
         bytes32 callId;
         bytes8 responseHash;
         uint32 deliveredValue;
+        uint32 sentAt; // seller-signed send time (0 on the failure path)
         uint32 arrival;
         bool statusOK;
         bytes sellerSig; // empty only on the failure path (statusOK == false)
@@ -109,6 +162,9 @@ contract ClauseEscrow is EIP712, ReentrancyGuard {
     // ─── Immutable configuration ──────────────────────────────────────────────
     address public immutable treasury;
     uint16 public immutable feeBps;
+    /// @notice How long the buyer has to confirm or dispute after the seller claims success.
+    uint32 public immutable disputeWindow;
+    uint32 public constant MAX_DISPUTE_WINDOW = 1 days;
 
     // ─── State ────────────────────────────────────────────────────────────────
     uint256 public serviceCount;
@@ -119,6 +175,9 @@ contract ClauseEscrow is EIP712, ReentrancyGuard {
     mapping(address => uint256) public totalBalance;
     mapping(address => mapping(address => Withdrawal)) public pendingWithdrawal;
     mapping(bytes32 => CallStatus) public callStatus;
+    mapping(bytes32 => Pot) private _pots;
+    /// @notice token => Σ amounts locked in open pots. Invariant: Σ balanceOf + locked == totalBalance.
+    mapping(address => uint256) public locked;
 
     // ─── Events ───────────────────────────────────────────────────────────────
     event ServiceRegistered(
@@ -142,6 +201,10 @@ contract ClauseEscrow is EIP712, ReentrancyGuard {
     event Refunded(bytes32 indexed callId, uint256 indexed serviceId, address buyer, uint256 amount);
     event Reclaimed(bytes32 indexed callId, address indexed buyer);
     event Skipped(bytes32 indexed callId, uint8 reason);
+    event PotOpened(bytes32 indexed callId, uint256 indexed serviceId, address indexed buyer, uint256 amount, uint32 expiry);
+    event Claimed(bytes32 indexed callId, bytes8 responseHash, uint32 deliveredValue, uint32 arrival, uint32 disputeUntil);
+    event Disputed(bytes32 indexed callId, address by);
+    event Resolved(bytes32 indexed callId, uint8 resolution);
 
     // ─── Errors ───────────────────────────────────────────────────────────────
     error ZeroAddress();
@@ -158,12 +221,24 @@ contract ClauseEscrow is EIP712, ReentrancyGuard {
     error AlreadyResolved();
     error NotExpired();
     error BadVoucherSig();
+    error BadSig();
+    error NotOpen();
+    error NotClaimed();
+    error VoucherExpired();
+    error VoucherLifetimeTooLong();
+    error MaxAmountBelowPrice();
+    error IssuedAfterWithdrawRequest();
+    error DisputeWindowClosed();
+    error NotFinalizable();
+    error BadReceipt(uint8 reason);
 
-    constructor(address treasury_, uint16 feeBps_) EIP712("ClauseEscrow", "1") {
+    constructor(address treasury_, uint16 feeBps_, uint32 disputeWindow_) EIP712("ClauseEscrow", "1") {
         if (treasury_ == address(0)) revert ZeroAddress();
         if (feeBps_ > MAX_FEE_BPS) revert InvalidParam();
+        if (disputeWindow_ == 0 || disputeWindow_ > MAX_DISPUTE_WINDOW) revert InvalidParam();
         treasury = treasury_;
         feeBps = feeBps_;
+        disputeWindow = disputeWindow_;
     }
 
     // ─── Services ─────────────────────────────────────────────────────────────
@@ -268,17 +343,22 @@ contract ClauseEscrow is EIP712, ReentrancyGuard {
         // 1. Recover voucher signer == buyer.
         if (v.buyer == address(0) || _recover(_voucherDigest(v), v.sig) != v.buyer) return SkipReason.BadVoucherSig;
 
-        // 2. Recover sellerSig over {callId, responseHash, deliveredValue} == service.signer.
+        // 2. Recover sellerSig over {callId, responseHash, deliveredValue, sentAt} == service.signer.
+        //    The gateway's arrival must sit within MAX_TRANSIT_SKEW of the seller's signed send time, so a
+        //    gateway acting alone cannot turn a late delivery into an on-time one (or the reverse).
         //    Failure path: if the seller never answered, there is nothing for it to sign. The gateway
         //    (already trusted for statusOK, PRD §8) may then attest statusOK = false with zeroed
         //    delivery fields. Every template ANDs statusOK, so this path can only produce a refund.
-        if (a.statusOK || a.sellerSig.length != 0) {
+        bool delivered = a.statusOK || a.sellerSig.length != 0;
+        if (delivered) {
             if (_recover(_sellerDigest(a), a.sellerSig) != s.signer) return SkipReason.BadSellerSig;
-        } else if (a.responseHash != bytes8(0) || a.deliveredValue != 0) {
+        } else if (a.responseHash != bytes8(0) || a.deliveredValue != 0 || a.sentAt != 0) {
             return SkipReason.BadFailureAttestation;
         }
         //    Gateway signature over {arrival, statusOK} (see Service.gateway).
         if (_recover(_gatewayDigest(a), a.gatewaySig) != s.gateway) return SkipReason.BadGatewaySig;
+        //    Both parties signed their side of the timing; they must agree within the window.
+        if (delivered && !_withinTransit(a.sentAt, a.arrival)) return SkipReason.ArrivalOutOfBounds;
 
         // 3. Reject if callId used, now > expiry, or maxAmount < price.
         if (callStatus[v.callId] != CallStatus.Unused) return SkipReason.CallAlreadyResolved;
@@ -332,6 +412,177 @@ contract ClauseEscrow is EIP712, ReentrancyGuard {
         if (v.buyer == address(0) || _recover(_voucherDigest(v), v.sig) != v.buyer) revert BadVoucherSig();
         callStatus[callId] = CallStatus.Reclaimed;
         emit Reclaimed(callId, v.buyer);
+    }
+
+    // ─── Pot flow ─────────────────────────────────────────────────────────────
+    /// @notice Step 1: lock the price for this call. Permissionless; the buyer's voucher signature authorises it.
+    function open(Voucher calldata v) external nonReentrant {
+        if (callStatus[v.callId] != CallStatus.Unused) revert AlreadyResolved();
+        if (v.serviceId == 0 || v.serviceId > serviceCount) revert UnknownService();
+        Service storage s = _services[v.serviceId];
+        if (v.buyer == address(0) || _recover(_voucherDigest(v), v.sig) != v.buyer) revert BadVoucherSig();
+        if (block.timestamp > v.expiry) revert VoucherExpired();
+        if (v.expiry < v.issuedAt || v.expiry - v.issuedAt > MAX_VOUCHER_LIFETIME) revert VoucherLifetimeTooLong();
+        if (v.maxAmount < s.price) revert MaxAmountBelowPrice();
+        Withdrawal storage w = pendingWithdrawal[v.buyer][s.token];
+        if (w.amount != 0 && v.issuedAt > w.requestedAt) revert IssuedAfterWithdrawRequest();
+        uint96 price = s.price;
+        if (balanceOf[v.buyer][s.token] < price) revert InsufficientBalance();
+
+        balanceOf[v.buyer][s.token] -= price;
+        locked[s.token] += price;
+        callStatus[v.callId] = CallStatus.Open;
+        _pots[v.callId] = Pot({
+            buyer: v.buyer,
+            amount: price,
+            serviceId: v.serviceId,
+            sealedHash: v.sealedHash,
+            quotedValue: v.quotedValue,
+            tolerance: v.tolerance,
+            deadline: v.deadline,
+            expiry: v.expiry,
+            responseHash: bytes8(0),
+            deliveredValue: 0,
+            arrival: 0,
+            disputeUntil: 0
+        });
+        emit PotOpened(v.callId, v.serviceId, v.buyer, price, v.expiry);
+    }
+
+    /// @notice Step 3, Success: the seller's signed receipt plus the gateway's arrival attestation.
+    ///         Starts the dispute window. Nothing is evaluated unless the buyer disputes.
+    function claim(Attestation calldata a) external nonReentrant {
+        if (callStatus[a.callId] != CallStatus.Open) revert NotOpen();
+        Pot storage p = _pots[a.callId];
+        if (block.timestamp > p.expiry) revert VoucherExpired();
+        Service storage s = _services[p.serviceId];
+        if (!a.statusOK) revert BadReceipt(uint8(SkipReason.BadFailureAttestation));
+        if (_recover(_sellerDigest(a), a.sellerSig) != s.signer) revert BadReceipt(uint8(SkipReason.BadSellerSig));
+        if (_recover(_gatewayDigest(a), a.gatewaySig) != s.gateway) revert BadReceipt(uint8(SkipReason.BadGatewaySig));
+        if (!_withinTransit(a.sentAt, a.arrival)) revert BadReceipt(uint8(SkipReason.ArrivalOutOfBounds));
+
+        uint32 until = uint32(block.timestamp) + disputeWindow;
+        p.responseHash = a.responseHash;
+        p.deliveredValue = a.deliveredValue;
+        p.arrival = a.arrival;
+        p.disputeUntil = until;
+        callStatus[a.callId] = CallStatus.Claimed;
+        emit Claimed(a.callId, a.responseHash, a.deliveredValue, a.arrival, until);
+    }
+
+    /// @notice Step 3, Failed → instant refund. The seller may admit failure at any time before the pot
+    ///         resolves; the gateway may attest one only before the seller has claimed success
+    ///         (the seller never answered). Either way it can only refund the buyer.
+    function reportFailure(bytes32 callId, bytes calldata sig) external nonReentrant {
+        CallStatus st = callStatus[callId];
+        if (st != CallStatus.Open && st != CallStatus.Claimed) revert NotOpen();
+        Pot storage p = _pots[callId];
+        Service storage s = _services[p.serviceId];
+        address signer = _recover(_hashTypedDataV4(keccak256(abi.encode(FAILURE_TYPEHASH, callId))), sig);
+        Resolution how;
+        if (signer == s.signer) how = Resolution.SellerFailed;
+        else if (signer == s.gateway && st == CallStatus.Open) how = Resolution.GatewayFailed;
+        else revert BadSig();
+        _refundPot(callId, p, s, how);
+    }
+
+    /// @notice Buyer confirms the delivery → instant pay. `sig` may be empty when the buyer sends the tx.
+    function confirm(bytes32 callId, bytes calldata sig) external nonReentrant {
+        CallStatus st = callStatus[callId];
+        if (st != CallStatus.Open && st != CallStatus.Claimed) revert NotOpen();
+        Pot storage p = _pots[callId];
+        _requireBuyer(p.buyer, CONFIRM_TYPEHASH, callId, sig);
+        _payPot(callId, p, _services[p.serviceId], Resolution.BuyerConfirmed);
+    }
+
+    /// @notice Buyer disputes the seller's claimed success. The circuit evaluates the seller-signed receipt
+    ///         against the voucher's terms: verdict 0 (the data broke the terms) refunds, 1 pays the seller.
+    function dispute(bytes32 callId, bytes calldata sig) external nonReentrant {
+        if (callStatus[callId] != CallStatus.Claimed) revert NotClaimed();
+        Pot storage p = _pots[callId];
+        if (block.timestamp > p.disputeUntil) revert DisputeWindowClosed();
+        _requireBuyer(p.buyer, DISPUTE_TYPEHASH, callId, sig);
+        Service storage s = _services[p.serviceId];
+
+        bytes memory input = potInput(callId);
+        (bool ok, uint8 verdict) = _eval(s.processor, s.circuitId, input);
+        if (!ok) revert ProcessorCallFailed();
+        emit Disputed(callId, msg.sender);
+        if (verdict == 1) _payPot(callId, p, s, Resolution.DisputeRejected);
+        else _refundPot(callId, p, s, Resolution.DisputeRefunded);
+        emit Adjudicated(callId, s.circuitId, verdict, input);
+    }
+
+    /// @notice Permissionless timer. A claimed pot whose window ended pays the seller (buyer silent);
+    ///         an open pot past its expiry with no receipt refunds the buyer.
+    function finalize(bytes32 callId) external nonReentrant {
+        if (!_finalize(callId)) revert NotFinalizable();
+    }
+
+    /// @notice Batch form of `finalize` for keepers: skips anything not yet due. Returns how many resolved.
+    function finalizeMany(bytes32[] calldata callIds) external nonReentrant returns (uint256 done) {
+        for (uint256 i; i < callIds.length; ++i) {
+            if (_finalize(callIds[i])) ++done;
+        }
+    }
+
+    function getPot(bytes32 callId) external view returns (Pot memory) {
+        return _pots[callId];
+    }
+
+    /// @notice The 41 bytes the circuit sees for this pot (terms + receipt). Same layout as settleBatch.
+    function potInput(bytes32 callId) public view returns (bytes memory) {
+        Pot storage p = _pots[callId];
+        return abi.encodePacked(
+            p.responseHash,
+            p.sealedHash,
+            p.arrival,
+            p.deadline,
+            _services[p.serviceId].grace,
+            p.disputeUntil != 0 ? uint8(1) : uint8(0), // statusOK: the seller claimed success
+            p.deliveredValue,
+            p.quotedValue,
+            p.tolerance
+        );
+    }
+
+    function _finalize(bytes32 callId) internal returns (bool) {
+        CallStatus st = callStatus[callId];
+        Pot storage p = _pots[callId];
+        if (st == CallStatus.Claimed && block.timestamp > p.disputeUntil) {
+            _payPot(callId, p, _services[p.serviceId], Resolution.WindowElapsed);
+            return true;
+        }
+        if (st == CallStatus.Open && block.timestamp > p.expiry) {
+            _refundPot(callId, p, _services[p.serviceId], Resolution.Unreported);
+            return true;
+        }
+        return false;
+    }
+
+    function _requireBuyer(address buyer, bytes32 typehash, bytes32 callId, bytes calldata sig) internal view {
+        if (msg.sender == buyer && sig.length == 0) return;
+        if (_recover(_hashTypedDataV4(keccak256(abi.encode(typehash, callId))), sig) != buyer) revert BadSig();
+    }
+
+    function _payPot(bytes32 callId, Pot storage p, Service storage s, Resolution how) internal {
+        uint256 amount = p.amount;
+        uint256 fee = (amount * s.feeBps) / 10_000;
+        locked[s.token] -= amount;
+        balanceOf[s.payee][s.token] += amount - fee;
+        if (fee != 0) balanceOf[treasury][s.token] += fee;
+        callStatus[callId] = CallStatus.Paid;
+        emit Paid(callId, p.serviceId, s.payee, amount - fee, fee);
+        emit Resolved(callId, uint8(how));
+    }
+
+    function _refundPot(bytes32 callId, Pot storage p, Service storage s, Resolution how) internal {
+        uint256 amount = p.amount;
+        locked[s.token] -= amount;
+        balanceOf[p.buyer][s.token] += amount;
+        callStatus[callId] = CallStatus.Refunded;
+        emit Refunded(callId, p.serviceId, p.buyer, amount);
+        emit Resolved(callId, uint8(how));
     }
 
     /// @notice Gas-free verdict preview through the same processor the escrow uses.
@@ -392,13 +643,22 @@ contract ClauseEscrow is EIP712, ReentrancyGuard {
     }
 
     function _sellerDigest(Attestation calldata a) internal view returns (bytes32) {
-        return _hashTypedDataV4(keccak256(abi.encode(SELLER_RECEIPT_TYPEHASH, a.callId, a.responseHash, a.deliveredValue)));
+        return _hashTypedDataV4(
+            keccak256(abi.encode(SELLER_RECEIPT_TYPEHASH, a.callId, a.responseHash, a.deliveredValue, a.sentAt))
+        );
+    }
+
+    function _withinTransit(uint32 sentAt, uint32 arrival) internal pure returns (bool) {
+        uint32 gap = arrival >= sentAt ? arrival - sentAt : sentAt - arrival;
+        return gap <= MAX_TRANSIT_SKEW;
     }
 
     function _gatewayDigest(Attestation calldata a) internal view returns (bytes32) {
         return _hashTypedDataV4(
             keccak256(
-                abi.encode(GATEWAY_ATTESTATION_TYPEHASH, a.callId, a.responseHash, a.deliveredValue, a.arrival, a.statusOK)
+                abi.encode(
+                    GATEWAY_ATTESTATION_TYPEHASH, a.callId, a.responseHash, a.deliveredValue, a.sentAt, a.arrival, a.statusOK
+                )
             )
         );
     }

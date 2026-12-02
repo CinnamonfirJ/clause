@@ -23,6 +23,7 @@ export function StatePill({ state, verdict }: { state: string; verdict?: number 
 export function CircuitChip({ status }: { status: CircuitStatus }) {
   const map: Record<CircuitStatus, [string, string, string]> = {
     configured: ['pay', 'Taped-out circuit', 'Verdicts come from the TapeOut processor on X Layer.'],
+    netlist: ['pay', 'On-chain NAND circuit', 'Disputes are decided by the Clause NAND netlist, evaluated gate by gate on-chain by NetlistProcessor.'],
     'dev-mock': ['pending', 'Dev mock processor', 'Local chain with a behavioural mock — not the taped-out circuit.'],
     'reference-model': ['neutral', 'Reference model · simulated', 'Simulated mode: verdicts come from the Clause reference model of the PRD rule, not a taped-out circuit.'],
     'pending-partner': ['pending', 'Awaiting tape-out', 'Circuit ID / processor not yet supplied by the TapeOut integration.'],

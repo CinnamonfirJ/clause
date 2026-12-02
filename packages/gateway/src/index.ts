@@ -11,11 +11,12 @@ ctx.crank.start(cfg.crankIntervalMs);
 const server = app.listen(cfg.port, () => {
   console.log(`
   ┌─ Clause gateway ──────────────────────────────────────────────
-  │ mode          ${cfg.mode}${cfg.mode === 'simulated' ? '  (wallet-free; reference-model verdicts; no chain)' : ''}
+  │ chain         ${cfg.chainId}${cfg.chainId === 31337 ? ' (local hardhat node)' : cfg.chainId === 1952 ? ' (X Layer testnet)' : cfg.chainId === 196 ? ' (X Layer)' : ''} · ${cfg.rpcUrl}
   │ api           ${cfg.publicUrl}
   │ escrow        ${cfg.escrowAddress}  (chainId ${cfg.chainId})
   │ attester      ${ctx.attester.address}
-  │ verdicts      ${ctx.settlement.verdictSource}
+  │ disputes      ${ctx.settlement.verdictSource}
+  │ window        ${cfg.disputeWindow}s to confirm or dispute, then the seller is paid
   │ services      ${ctx.store.listServices().map((s) => `${s.id}:${s.template}`).join(' ')}
   │ crank         every ${cfg.crankIntervalMs}ms
   └───────────────────────────────────────────────────────────────`);

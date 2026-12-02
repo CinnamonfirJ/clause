@@ -33,7 +33,7 @@ export async function api<T>(path: string, init?: { method?: string; json?: unkn
   return body as T;
 }
 
-export type CircuitStatus = 'configured' | 'dev-mock' | 'reference-model' | 'pending-partner';
+export type CircuitStatus = 'netlist' | 'configured' | 'dev-mock' | 'reference-model' | 'pending-partner';
 
 export interface GatewayConfig {
   mode: 'simulated' | 'chain';
@@ -105,7 +105,11 @@ export interface Account {
 export interface CallSummary {
   callId: string;
   serviceId: string;
-  state: 'in_flight' | 'attested' | 'paid' | 'refunded' | 'reclaimed' | 'skipped';
+  state: 'in_flight' | 'open' | 'claimed' | 'paid' | 'refunded' | 'reclaimed' | 'error' | 'attested' | 'skipped';
+  pot?: string;
+  resolution?: string | null;
+  disputed?: boolean;
+  disputeUntil?: number | null;
   verdict: number | null;
   expectedVerdict: number | null;
   failureReason: string | null;
@@ -127,7 +131,7 @@ export interface Receipt {
   mode: 'simulated' | 'chain';
   verdictSource: string;
   state: CallSummary['state'];
-  outcome: 'paid' | 'refunded' | 'reclaimed' | 'pending' | 'stuck';
+  outcome: 'paid' | 'refunded' | 'reclaimed' | 'pending' | 'stuck' | 'not-charged';
   verdict: number | null;
   expectedVerdict: number | null;
   service: { id: string; name: string; template: TemplateId; templateRule: string; circuitId: string; processor: string; circuitStatus: CircuitStatus; tapeoutUrl: string | null; grace: number; price: string; feeBps: number };
@@ -139,7 +143,7 @@ export interface Receipt {
   quote: { plaintext: string; sealedHash: string; quotedValue: number; tolerance: number; issuedAt: number; deadline: number; expiry: number; check: { ok: boolean; problems: string[] } } | null;
   delivery: { status: number | null; failureReason: string | null; body: string | null };
   signatures: { voucher: SigCheck; seller: SigCheck | null; gateway: SigCheck | null };
-  attestation: { callId: string; responseHash: string; deliveredValue: number; arrival: number; statusOK: boolean; sellerSig: string; gatewaySig: string } | null;
+  attestation: { callId: string; responseHash: string; deliveredValue: number; sentAt?: number; arrival: number; statusOK: boolean; sellerSig: string; gatewaySig: string } | null;
   tx: { hash: string; url: string | null } | null;
   skipReason: string | null;
   timestamps: { created: number; attested: number | null; settled: number | null };
@@ -149,6 +153,6 @@ export interface Receipt {
 export interface RuleTestResult {
   verdict: 0 | 1;
   clauses: Clause[];
-  engine: { id: string; kind: string; note: string };
+  engine: { id: string; kind: string; note: string; gates?: number; depth?: number; referenceVerdict?: number; agreesWithReference?: boolean };
   onchain: { available: boolean; verdict?: number; agrees?: boolean; via?: string; reason?: string; circuitStatus?: string } | null;
 }

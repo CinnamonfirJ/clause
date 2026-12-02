@@ -1,6 +1,16 @@
 require('@nomicfoundation/hardhat-ethers');
 require('@nomicfoundation/hardhat-chai-matchers');
 
+// The repo-root .env (same file the gateway reads). Real environment variables win.
+const fs = require('fs');
+const envFile = require('path').join(__dirname, '..', '..', '.env');
+if (fs.existsSync(envFile)) {
+  for (const line of fs.readFileSync(envFile, 'utf8').split(/\r?\n/)) {
+    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
+    if (m && !line.trim().startsWith('#') && process.env[m[1]] === undefined) process.env[m[1]] = m[2].replace(/^["']|["']$/g, '');
+  }
+}
+
 const accounts = process.env.DEPLOYER_PRIVATE_KEY ? [process.env.DEPLOYER_PRIVATE_KEY] : [];
 
 /** @type import('hardhat/config').HardhatUserConfig */
@@ -23,9 +33,8 @@ module.exports = {
       accounts,
     },
     xlayerTestnet: {
-      // [VERIFY] X Layer testnet RPC/chainId — set via env before use.
-      url: process.env.XLAYER_TESTNET_RPC_URL || '',
-      chainId: Number(process.env.XLAYER_TESTNET_CHAIN_ID || 1952),
+      url: process.env.XLAYER_TESTNET_RPC_URL || 'https://testrpc.xlayer.tech/terigon',
+      chainId: 1952,
       accounts,
     },
   },

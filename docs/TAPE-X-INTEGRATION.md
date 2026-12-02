@@ -17,6 +17,8 @@ This document is for the partner implementing the **TapeOut / X Layer ("Tape X")
 | Processor interface (the boundary) | `packages/contracts/contracts/interfaces/IClauseProcessor.sol` | **Assumed, [VERIFY]** |
 | 41-byte input builder | `ClauseEscrow._buildInput`, `packages/core/src/input.ts`, `packages/core/src/settle.ts` | Implemented per PRD §4, **[VERIFY]** |
 | Reference model of Templates E and B | `packages/core/src/rules.ts` | Implemented (a behavioural model, **not** a circuit) |
+| Reference NAND netlists + gate-level simulator | `packages/core/src/netlist.ts`, `packages/core/netlists/` (`npm run netlists`) | Implemented: E = 984 NAND2, B = 1,566 NAND2; equal to the reference model on all 10,008 vectors. A cross-check for your netlists, not the taped-out circuit |
+| Deployment preflight (read-only) | `scripts/preflight.mjs`, `docs/DEPLOY.md` | Implemented |
 | 10,008 test vectors (8 mandatory + 10k random) | `packages/core/vectors/vectors.json` (`npm run vectors`) | Implemented |
 | Processor cross-check tool | `packages/contracts/scripts/verify-processor.cjs` | Implemented; runs against any processor |
 | DEV MOCK processor | `packages/contracts/contracts/dev-mocks/MockRuleProcessor.sol` | Local or test only; deploy script refuses it on public chains |
@@ -84,7 +86,9 @@ interface RuleEngine {
 }
 ```
 
-`GET /v1/rule/:serviceId/test` currently reports `engine.kind = "reference-model"`. To add your gas-free **netlist simulator** (PRD §6 "Local netlist sim"), implement a `RuleEngine` with `kind: 'netlist-sim'` and call it from `ruleTest` in `packages/gateway/src/app.ts`. The response shape already has a slot for the engine label. `?onchain=1` already calls `ClauseEscrow.previewVerdict` → your processor.
+`GET /v1/rule/:serviceId/test` now evaluates gate by gate on the Clause **reference NAND netlists** (`netlistEngine`, `engine.kind = "netlist-sim"`) and reports agreement with the reference model. If your netlist format differs, load your netlist into the same simulator (`simulate()` in `packages/core/src/netlist.ts`: NAND2 gates over a 328-bit input, byte 0 MSB first) or implement your own `RuleEngine`. `?onchain=1` already calls `ClauseEscrow.previewVerdict` → your processor.
+
+Note: the seller now signs its send time (`sentAt`) and the escrow bounds the gateway's `arrival` to ±3 s of it (DECISIONS D22). This is checked **outside** the circuit; the 41-byte input and the templates are unchanged.
 
 ### 3.4 Configuration (no code changes)
 
@@ -154,7 +158,7 @@ npm start
 2. Optionally `ESCROW_ADDRESS=… SERVICE_ID_E=… SERVICE_ID_B=…` with the same script, to go through `ClauseEscrow.previewVerdict` (the exact settlement path).
 3. Fork test (PRD milestone Nov 25–26, "chain verdict moves funds"): run the gateway in chain mode against X Layer (or a fork), then `npm run agent -- --calls 10 --kill-at 6`. Expect 5 `Paid` and 5 `Refunded` events, with tx links on every receipt.
 4. Rule tester → **Verify on-chain** must say "matches" for the PRD presets.
-5. Record measured `settleBatch` gas per call in `SUBMISSION.md`. With the DEV MOCK it's **65,581 gas/call** in a batch of 10. Your processor adds its own eval cost on top.
+5. Record measured `settleBatch` gas per call in `SUBMISSION.md`. With the DEV MOCK it's **66,182 gas/call** in a batch of 10. Your processor adds its own eval cost on top.
 
 ## 9. Unresolved decisions (need agreement)
 

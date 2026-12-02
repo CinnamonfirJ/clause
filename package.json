@@ -13,13 +13,16 @@
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "dev:chain": "node scripts/dev-chain.mjs",
+    "deploy:testnet": "npm run deploy:testnet -w @clause/contracts",
     "build": "npm run build -w @clause/web",
     "start": "npm run start -w @clause/gateway",
     "typecheck": "npm run typecheck -w @clause/core && npm run typecheck -w @clause/gateway && npm run typecheck -w @clause/web",
     "vectors": "npm run vectors -w @clause/core",
     "test": "npm run test -w @clause/core && npm run test -w @clause/contracts && npm run test -w @clause/gateway",
     "test:e2e:chain": "node scripts/e2e-chain.mjs",
-    "agent": "npm run agent -w @clause/gateway --"
+    "agent": "npm run agent -w @clause/gateway --",
+    "preflight": "node scripts/preflight.mjs",
+    "netlists": "npm run netlists -w @clause/core"
   },
   "engines": {
     "node": ">=22.13"

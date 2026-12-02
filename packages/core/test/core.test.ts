@@ -19,6 +19,7 @@ import {
   recoverVoucherSigner,
   signGatewayAttestation,
   signSellerReceipt,
+  withinTransit,
   signVoucher,
   toleranceFromBps,
   utf8,
@@ -118,15 +119,18 @@ test('EIP-712 signatures recover for voucher, seller receipt, gateway attestatio
   assert.equal(recoverVoucherSigner(domain, voucher), buyer.address);
   assert.notEqual(recoverVoucherSigner(domain, { ...voucher, quotedValue: 2 }), buyer.address, 'terms are bound');
 
-  const r = { callId: voucher.callId, responseHash: '0x1122334455667788', deliveredValue: 5 };
+  const r = { callId: voucher.callId, responseHash: '0x1122334455667788', deliveredValue: 5, sentAt: 2 };
   const sellerSig = await signSellerReceipt(seller, domain, r);
   assert.equal(recoverSellerSigner(domain, r, sellerSig), seller.address);
+  assert.notEqual(recoverSellerSigner(domain, { ...r, sentAt: 1 }, sellerSig), seller.address, 'send time is bound');
   assert.equal(recoverSellerSigner(domain, r, '0x'), null);
+  assert.ok(withinTransit(10, 13) && withinTransit(13, 10) && !withinTransit(10, 14), 'MAX_TRANSIT_SKEW window is ±3 s');
 
   const a = { ...r, arrival: 2, statusOK: true };
   const gatewaySig = await signGatewayAttestation(gateway, domain, a);
   assert.equal(recoverGatewaySigner(domain, { ...a, sellerSig, gatewaySig }), gateway.address);
   assert.notEqual(recoverGatewaySigner(domain, { ...a, arrival: 1, sellerSig, gatewaySig }), gateway.address);
+  assert.notEqual(recoverGatewaySigner(domain, { ...a, sentAt: 1, sellerSig, gatewaySig }), gateway.address, 'gateway signs the send time it saw');
 });
 
 test('checkQuote catches a sealed hash that does not match the plaintext', () => {

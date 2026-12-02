@@ -1,11 +1,20 @@
 /**
- * Demo FX seller — a real HTTP API that implements the Clause seller protocol and signs
- * every delivery with its own key. Rates are SYNTHETIC (a random walk around realistic
- * levels); this is demo data, labelled as such in every response.
+ * FX seller — a real HTTP API that implements the Clause seller protocol and signs every delivery
+ * with its own key. Rates are LIVE market rates (Coinbase exchange rates, falling back to
+ * open.er-api.com); every body says which source and when. If no live rate can be had, the seller
+ * admits failure with a signed Failure{callId} — the escrow refunds the buyer at once.
  *
  *   API   :4100  /sealed/{quote,deliver}  → Template E service (delivers the exact sealed bytes)
  *                /live/{quote,deliver}    → Template B service (delivers a fresh rate)
  *   Admin :4101  POST /kill | /revive | /fault, GET /status
+ *
+ * Faults (to exercise every pot rule on demand):
+ *   error   seller admits failure (signed)            → instant refund
+ *   kill    seller dies mid-request (no signature)    → gateway attests failure → instant refund
+ *   drift   live rate +30 bps, still signed Success   → buyer disputes → circuit refunds
+ *   tamper  sealed bytes swapped, signed Success      → buyer disputes → circuit refunds
+ *   late    answers after deadline + grace            → buyer disputes → circuit refunds
+ *   skew    signs a send time 30 s in the past        → gateway refuses the receipt → refund
  *
  * Kill switch (PRD §6 "POST /demo/seller/kill — demo spine"):
  *   - global: the API listener is actually closed → connections are refused.
@@ -15,10 +24,11 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import { Wallet } from 'ethers';
-import { clauseDomain, hash8, signSellerReceipt, utf8 } from '@clause/core';
+import { clauseDomain, hash8, signCallAction, signSellerReceipt, utf8 } from '@clause/core';
+import { RateFeed } from './rates.js';
 
-export type Fault = 'none' | 'kill' | 'late' | 'drift' | 'tamper' | 'error';
-export const FAULTS: Fault[] = ['none', 'kill', 'late', 'drift', 'tamper', 'error'];
+export type Fault = 'none' | 'kill' | 'late' | 'drift' | 'tamper' | 'error' | 'skew';
+export const FAULTS: Fault[] = ['none', 'kill', 'late', 'drift', 'tamper', 'error', 'skew'];
 
 export interface DemoSellerOptions {
   port: number;
@@ -31,10 +41,12 @@ export interface DemoSellerOptions {
   lateMs?: number;
   /** Auto-revive after a global kill so a public demo heals itself. 0 = never. */
   autoReviveMs?: number;
+  /** Rate source (tests inject a fixed one). */
+  feed?: RateFeed;
 }
 
 const DECIMALS = 5;
-const PAIRS: Record<string, number> = { EURUSD: 1.0832, GBPUSD: 1.2675, USDJPY: 151.23, AUDUSD: 0.6551, USDCHF: 0.8843 };
+export const PAIRS = ['USDNGN', 'EURUSD', 'GBPUSD', 'USDJPY', 'EURNGN', 'GBPNGN', 'USDKES', 'USDGHS', 'USDZAR', 'USDCAD'];
 
 interface SessionState {
   fault: Fault;
@@ -46,18 +58,18 @@ export class DemoSeller {
   private api?: Server;
   private admin?: Server;
   private sockets = new Set<Socket>();
-  private rates = new Map<string, number>();
+  readonly feed: RateFeed;
   private sealed = new Map<string, { bytes: Uint8Array; value: number; at: number }>();
   private sessions = new Map<string, SessionState>();
   private globalFault: Fault = 'none';
   private killedAt: number | null = null;
   private reviveTimer?: NodeJS.Timeout;
   private counter = 0;
-  stats = { quotes: 0, deliveries: 0, dropped: 0 };
+  stats = { quotes: 0, deliveries: 0, dropped: 0, failures: 0 };
 
   constructor(readonly o: DemoSellerOptions) {
     this.wallet = new Wallet(o.signerKey);
-    for (const [p, r] of Object.entries(PAIRS)) this.rates.set(p, r);
+    this.feed = o.feed ?? new RateFeed();
   }
 
   get address() {
@@ -136,45 +148,36 @@ export class DemoSeller {
 
   status(session: string | null) {
     return {
-      seller: 'clause-demo-fx (synthetic rates)',
+      seller: 'clause-fx (live market rates)',
+      feed: this.feed.status(),
       signer: this.address,
       running: this.running,
       killedAt: this.killedAt,
       autoReviveMs: this.o.autoReviveMs ?? 0,
       globalFault: this.globalFault,
       sessionFault: session ? this.sessions.get(session)?.fault ?? 'none' : null,
-      pairs: Object.keys(PAIRS),
+      pairs: PAIRS,
       stats: this.stats,
     };
   }
 
-  private rate(pair: string): number {
-    // ±0.4 bps random walk per read, mean-reverting toward the seed level.
-    const seed = PAIRS[pair];
-    const cur = this.rates.get(pair)!;
-    const step = cur * ((Math.random() - 0.5) * 0.8e-4);
-    const next = cur + step + (seed - cur) * 0.05;
-    this.rates.set(pair, next);
-    return next;
-  }
-
-  private body(pair: string, rate: number, extra: Record<string, unknown> = {}) {
-    const value = Math.round(rate * 10 ** DECIMALS);
+  private body(pair: string, rate: { rate: number; source: string; asOf: number }, extra: Record<string, unknown> = {}) {
+    const value = Math.round(rate.rate * 10 ** DECIMALS);
     const text = JSON.stringify({
       pair,
       rate: (value / 10 ** DECIMALS).toFixed(DECIMALS),
       value,
       decimals: DECIMALS,
-      asOf: Math.floor(Date.now() / 1000),
-      source: 'clause-demo-fx (synthetic)',
+      asOf: rate.asOf,
+      source: rate.source,
       ...extra,
     });
     return { bytes: utf8(text), value };
   }
 
-  private async sign(callId: string, bytes: Uint8Array, value: number) {
+  private async sign(callId: string, bytes: Uint8Array, value: number, sentAt: number) {
     const domain = clauseDomain(this.o.chainId, this.o.escrow);
-    return signSellerReceipt(this.wallet, domain, { callId, responseHash: hash8(bytes), deliveredValue: value });
+    return signSellerReceipt(this.wallet, domain, { callId, responseHash: hash8(bytes), deliveredValue: value, sentAt });
   }
 
   private async handleApi(req: IncomingMessage, res: ServerResponse) {
@@ -186,11 +189,17 @@ export class DemoSeller {
     if (!m || req.method !== 'GET') return json(res, 404, { error: 'not found' });
     const [, kind, op] = m;
     const pair = (url.searchParams.get('pair') ?? '').toUpperCase();
-    if (!(pair in PAIRS)) return json(res, 400, { error: `unknown pair; supported: ${Object.keys(PAIRS).join(', ')}` });
+    if (!PAIRS.includes(pair)) return json(res, 400, { error: `unknown pair; supported: ${PAIRS.join(', ')}` });
 
     if (op === 'quote') {
       this.stats.quotes++;
-      const { bytes, value } = this.body(pair, this.rate(pair), kind === 'sealed' ? { quoteRef: `q${++this.counter}` } : {});
+      let live;
+      try {
+        live = await this.feed.rate(pair);
+      } catch (e: any) {
+        return json(res, 503, { error: `no live rate for ${pair}: ${e?.message ?? e}` });
+      }
+      const { bytes, value } = this.body(pair, live, kind === 'sealed' ? { quoteRef: `q${++this.counter}` } : {});
       const ref = `q${kind === 'sealed' ? this.counter : ++this.counter}`;
       if (kind === 'sealed') this.sealed.set(ref, { bytes, value, at: Date.now() });
       this.gcSealed();
@@ -207,7 +216,7 @@ export class DemoSeller {
       req.socket.destroy(); // the seller "dies" mid-request: no response, no signature
       return;
     }
-    if (fault === 'error') return json(res, 503, { error: 'upstream rate engine unavailable' });
+    if (fault === 'error') return this.admitFailure(res, callId, 'rate engine unavailable (injected fault)');
     if (fault === 'late') await sleep(this.o.lateMs ?? 10_000);
 
     let bytes: Uint8Array;
@@ -217,15 +226,41 @@ export class DemoSeller {
       const q = this.sealed.get(ref);
       if (!q) return json(res, 404, { error: 'unknown quoteRef' });
       ({ bytes, value } = q);
-      if (fault === 'tamper') ({ bytes, value } = this.body(pair, this.rate(pair), { quoteRef: ref })); // different bytes than sealed
+      if (fault === 'tamper') {
+        // Different bytes than the sealed quote, still signed as a success.
+        const fake = { rate: (value / 10 ** DECIMALS) * 1.01, source: 'tampered', asOf: Math.floor(Date.now() / 1000) };
+        ({ bytes, value } = this.body(pair, fake, { quoteRef: ref }));
+      }
     } else {
-      const rate = this.rate(pair) * (fault === 'drift' ? 1.003 : 1); // +30 bps drift
-      ({ bytes, value } = this.body(pair, rate));
+      let live;
+      try {
+        live = await this.feed.rate(pair);
+      } catch (e: any) {
+        // No live rate: the seller says so, signed, and the buyer is refunded at once.
+        return this.admitFailure(res, callId, `no live rate for ${pair}: ${e?.message ?? e}`);
+      }
+      if (fault === 'drift') live = { ...live, rate: live.rate * 1.003 }; // +30 bps, still signed as a success
+      ({ bytes, value } = this.body(pair, live));
     }
-    const signature = await this.sign(callId, bytes, value);
+    // 'skew': the seller signs a send time 30 s in the past (a bad clock, or an attempt to look on time).
+    const sentAt = Math.floor(Date.now() / 1000) - (fault === 'skew' ? 30 : 0);
+    const signature = await this.sign(callId, bytes, value, sentAt);
     this.stats.deliveries++;
-    res.writeHead(200, { 'content-type': 'application/json', 'x-clause-value': String(value), 'x-clause-signature': signature });
+    res.writeHead(200, {
+      'content-type': 'application/json',
+      'x-clause-value': String(value),
+      'x-clause-sent-at': String(sentAt),
+      'x-clause-signature': signature,
+    });
     res.end(bytes);
+  }
+
+  /** Seller-signed Failure{callId}: an admission the escrow turns into an instant refund. */
+  private async admitFailure(res: ServerResponse, callId: string, reason: string) {
+    const sig = await signCallAction(this.wallet, clauseDomain(this.o.chainId, this.o.escrow), 'Failure', callId);
+    this.stats.failures++;
+    res.writeHead(503, { 'content-type': 'application/json', 'x-clause-failure-signature': sig });
+    res.end(JSON.stringify({ error: reason, failure: 'signed — refund the buyer' }));
   }
 
   private gcSealed() {

@@ -10,8 +10,12 @@
  *     X-Clause-Call-Id: <bytes32>   (request header)
  *     200, body = raw response bytes (hashed exactly — never canonicalized)
  *     X-Clause-Value: <uint32>      delivered value
- *     X-Clause-Signature: <0x…>     EIP-712 SellerReceipt{callId, responseHash, deliveredValue}
- *                                   signed by the service's registered signer
+ *     X-Clause-Sent-At: <uint32>    unix seconds when the seller sent the response (NTP-synced clock)
+ *     X-Clause-Signature: <0x…>     EIP-712 SellerReceipt{callId, responseHash, deliveredValue, sentAt}
+ *                                   signed by the service's registered signer. The escrow rejects the
+ *                                   receipt if |gateway arrival − sentAt| > MAX_TRANSIT_SKEW (3 s).
+ *     non-200 = Failed. The seller may add
+ *     X-Clause-Failure-Signature: <0x…>  EIP-712 Failure{callId}: the seller admits it failed → instant refund
  */
 import { assertUpstreamAllowed } from './net-guard.js';
 import type { ServiceRow } from './db.js';
@@ -26,8 +30,8 @@ export interface SellerQuote {
 }
 
 export type SellerDelivery =
-  | { ok: true; bytes: Uint8Array; value: number; signature: string; status: number; contentType: string | null; arrivalMs: number }
-  | { ok: false; reason: string; status: number | null; bytes: Uint8Array | null; contentType: string | null; arrivalMs: number };
+  | { ok: true; bytes: Uint8Array; value: number; sentAt: number; signature: string; status: number; contentType: string | null; arrivalMs: number }
+  | { ok: false; reason: string; status: number | null; bytes: Uint8Array | null; contentType: string | null; arrivalMs: number; failureSig?: string | null };
 
 export class SellerError extends Error {
   constructor(message: string, readonly status: number | null = null, readonly body?: string) {
@@ -105,12 +109,30 @@ export async function fetchDelivery(
     const bytes = await readBody(res);
     const arrivalMs = Date.now();
     const contentType = res.headers.get('content-type');
-    if (res.status !== 200) return { ok: false, reason: `seller returned HTTP ${res.status}`, status: res.status, bytes, contentType, arrivalMs };
+    if (res.status !== 200) {
+      let detail = '';
+      try {
+        detail = String(JSON.parse(new TextDecoder().decode(bytes))?.error ?? '').slice(0, 160);
+      } catch {
+        /* not JSON */
+      }
+      return {
+        ok: false,
+        reason: `seller returned HTTP ${res.status}${detail ? `: ${detail}` : ''}`,
+        status: res.status,
+        bytes,
+        contentType,
+        arrivalMs,
+        failureSig: res.headers.get('x-clause-failure-signature'),
+      };
+    }
     const value = parseUint32(res.headers.get('x-clause-value'));
     const signature = res.headers.get('x-clause-signature');
+    const sentAt = parseUint32(res.headers.get('x-clause-sent-at'));
     if (value === null) return { ok: false, reason: 'seller response missing X-Clause-Value', status: res.status, bytes, contentType, arrivalMs };
+    if (sentAt === null) return { ok: false, reason: 'seller response missing X-Clause-Sent-At', status: res.status, bytes, contentType, arrivalMs };
     if (!signature) return { ok: false, reason: 'seller response missing X-Clause-Signature', status: res.status, bytes, contentType, arrivalMs };
-    return { ok: true, bytes, value, signature, status: res.status, contentType, arrivalMs };
+    return { ok: true, bytes, value, sentAt, signature, status: res.status, contentType, arrivalMs };
   } catch (e: any) {
     return { ok: false, reason: e instanceof SellerError ? e.message : describeFetchError(e), status: null, bytes: null, contentType: null, arrivalMs: Date.now() };
   }

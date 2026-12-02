@@ -7,6 +7,8 @@ import {
   hexToBytes,
   INPUT_LENGTH,
   mandatoryVectors,
+  netlistFor,
+  simulate,
   TEMPLATES,
   type FieldSpec,
   type InputFields,
@@ -98,6 +100,11 @@ export function RuleTester({ params }: { params: URLSearchParams }) {
   const service = list.find((s) => s.id === serviceId) ?? list.find((s) => s.template === 'E') ?? list[0];
   const template: TemplateId = service?.template ?? 'E';
   const local = useMemo(() => evaluate(template, bytes), [template, bytes]);
+  // The same input through real gates (reference NAND netlist), in the browser.
+  const gates = useMemo(() => {
+    const net = netlistFor(template);
+    return { verdict: simulate(net, bytes), nand: net.stats.nand };
+  }, [template, bytes]);
   const fields = local.fields;
   const hex = bytesToHex(bytes);
 
@@ -207,7 +214,12 @@ export function RuleTester({ params }: { params: URLSearchParams }) {
             <div>
               <h2>{local.verdict ? 'Pay seller' : 'Refund buyer'}</h2>
               <p className="small">
-                {server ? (agree ? 'Gateway agrees.' : <b>Gateway disagrees: {server.verdict}</b>) : serverErr ? 'Gateway check unavailable.' : 'Checking with the gateway…'}
+                {server ? (agree ? 'Gateway agrees.' : <b>Gateway disagrees: {server.verdict}</b>) : serverErr ? 'Gateway check unavailable.' : 'Checking with the gateway…'}{' '}
+                {gates.verdict === local.verdict ? (
+                  <span className="muted">Gate-level netlist ({gates.nand.toLocaleString()} NAND) agrees.</span>
+                ) : (
+                  <b>Gate-level netlist disagrees: {gates.verdict}</b>
+                )}
               </p>
             </div>
           </section>
@@ -356,8 +368,9 @@ export function RuleTester({ params }: { params: URLSearchParams }) {
           </section>
           {cfg && (
             <p className="tiny muted">
-              Local evaluation uses the Clause reference model of the PRD rule. Gate-level netlist simulation and the taped-out circuit belong to the TapeOut
-              integration. The on-chain check above is the one that binds.
+              Every edit is evaluated twice: by the reference model of the PRD rule (which explains each clause) and gate by gate on the Clause reference
+              NAND netlist ({gates.nand.toLocaleString()} gates). The taped-out circuit belongs to the TapeOut integration; the on-chain check above is the one
+              that binds.
             </p>
           )}
         </div>

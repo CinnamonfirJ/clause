@@ -13,17 +13,18 @@ import {
   hexToBytes,
   INPUT_LENGTH,
   mandatoryVectors,
+  netlistFor,
+  simulate,
   sameAddress,
   TEMPLATES,
   X402_DEVIATION_NOTE,
   type TemplateId,
 } from '@clause/core';
 import type { AppContext } from './bootstrap.js';
-import { REPO_ROOT, SIM_PROCESSOR } from './config.js';
+import { REPO_ROOT } from './config.js';
 import { nowSec, type ServiceRow } from './db.js';
 import { HttpError } from './gateway.js';
 import { assertUpstreamAllowed } from './net-guard.js';
-import type { ChainSettlement } from './settlement/chain.js';
 
 const SESSION_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -132,6 +133,8 @@ export function createApp(ctx: AppContext) {
       gatewayAddress: ctx.attester.address,
       explorerUrl: cfg.explorerUrl || null,
       verdictSource: settlement.verdictSource,
+      disputeWindow: cfg.disputeWindow,
+      testToken: cfg.testToken,
       circuits: {
         E: { ...cfg.circuits.E, ...TEMPLATES.E },
         B: { ...cfg.circuits.B, ...TEMPLATES.B },
@@ -141,7 +144,7 @@ export function createApp(ctx: AppContext) {
         sellerEmbedded: cfg.demo.sellerEmbedded,
         fundAmount: cfg.demo.fundAmount.toString(),
         services: ctx.demoServiceIds,
-        faucet: cfg.mode === 'simulated' || !!cfg.demo.funderPrivateKey,
+        faucet: cfg.testToken && (!!cfg.demo.funderPrivateKey || cfg.chainId === 31337),
       },
       crankIntervalMs: cfg.crankIntervalMs,
       voucherTtlSeconds: cfg.voucherTtlSeconds,
@@ -196,40 +199,12 @@ export function createApp(ctx: AppContext) {
     const description = String(b.description ?? '').slice(0, 280);
 
     let row: ServiceRow;
-    if (cfg.mode === 'simulated') {
-      const price = String(b.price ?? '');
-      const grace = Number(b.grace ?? 5);
-      if (!/^\d{1,28}$/.test(price) || BigInt(price) === 0n) throw new HttpError(400, 'price must be a positive integer in token base units');
-      if (!Number.isInteger(grace) || grace < 0 || grace > 3600) throw new HttpError(400, 'grace must be 0–3600 seconds');
-      if (!isAddress(b.payee) || !isAddress(b.signer)) throw new HttpError(400, 'payee and signer must be addresses');
-      row = {
-        id: store.nextSimServiceId(),
-        name,
-        template,
-        circuitId: cfg.circuits[template].circuitId,
-        processor: SIM_PROCESSOR,
-        payee: getAddress(b.payee),
-        signer: getAddress(b.signer),
-        gateway: ctx.attester.address,
-        token: cfg.token.address,
-        price,
-        grace,
-        feeBps: 100,
-        toleranceBps,
-        slaSeconds,
-        valueDecimals,
-        upstreamUrl: upstream,
-        description,
-        source: 'seller',
-        registerTx: null,
-        createdAt: nowSec(),
-      };
-    } else {
+    {
       // Chain mode: the seller registered on-chain with their own wallet; we index it after verifying.
       const id = String(b.serviceId ?? '');
-      if (!/^\d+$/.test(id)) throw new HttpError(400, 'serviceId (from the ServiceRegistered event) is required in chain mode');
+      if (!/^\d+$/.test(id)) throw new HttpError(400, 'serviceId (from the ServiceRegistered event) is required');
       if (store.getService(id)) throw new HttpError(409, 'service already indexed');
-      const escrow = new Contract(cfg.escrowAddress, CLAUSE_ESCROW_ABI as unknown as string[], (settlement as ChainSettlement).provider);
+      const escrow = new Contract(cfg.escrowAddress, CLAUSE_ESCROW_ABI as unknown as string[], settlement.provider);
       let s: any;
       try {
         s = await escrow.getService(BigInt(id));
@@ -298,7 +273,26 @@ export function createApp(ctx: AppContext) {
   // ─── Receipts & calls ─────────────────────────────────────────────────────
   app.get('/v1/receipts/:callId', (req, res) => {
     if (!/^0x[0-9a-fA-F]{64}$/.test(req.params.callId)) throw new HttpError(400, 'callId must be bytes32 hex');
-    res.json(gateway.receipt(req.params.callId));
+    res.json(gateway.receipt(req.params.callId.toLowerCase()));
+  });
+
+  // The buyer's decision on a delivery: POST {sig} with an EIP-712 Confirm / Dispute {callId} signed by the buyer.
+  const decideLimiter = rateLimit('decide', 120, 60_000);
+  const callIdParam = (req: Request) => {
+    const id = String(req.params.callId ?? '');
+    if (!/^0x[0-9a-fA-F]{64}$/.test(id)) throw new HttpError(400, 'callId must be bytes32 hex');
+    return id.toLowerCase();
+  };
+  app.post('/v1/calls/:callId/confirm', decideLimiter, async (req, res) => {
+    res.json({ payment: await gateway.decide(callIdParam(req), 'Confirm', req.body?.sig) });
+  });
+  app.post('/v1/calls/:callId/dispute', decideLimiter, async (req, res) => {
+    res.json({ payment: await gateway.decide(callIdParam(req), 'Dispute', req.body?.sig) });
+  });
+  app.get('/v1/calls/:callId', (req, res) => {
+    const call = store.getCall(callIdParam(req));
+    if (!call) throw new HttpError(404, 'unknown callId');
+    res.json({ payment: gateway.paymentFor(call) });
   });
 
   app.get('/v1/calls', (req, res) => {
@@ -311,10 +305,15 @@ export function createApp(ctx: AppContext) {
       serviceId: c.serviceId,
       buyer: c.buyer,
       state: c.state,
+      pot: gateway.potState(c),
+      resolution: c.resolution,
+      disputed: c.disputed,
+      disputeUntil: c.disputeUntil,
       verdict: c.verdict,
       expectedVerdict: c.expectedVerdict,
       failureReason: c.failureReason,
       skipReason: c.skipReason,
+      deliveredValue: c.attestation?.statusOK ? c.attestation.deliveredValue : null,
       settleTx: c.settleTx,
       settleTxUrl: settlement.txUrl(c.settleTx),
       createdAt: c.createdAt,
@@ -356,17 +355,16 @@ export function createApp(ctx: AppContext) {
     }
     if (bytes.length !== INPUT_LENGTH) throw new HttpError(400, `input must be exactly ${INPUT_LENGTH} bytes (got ${bytes.length})`);
     const e = evaluate(s.template, bytes);
+    // Verdict through real gates (reference NAND netlist); the behavioural model explains it clause by clause.
+    const net = netlistFor(s.template);
+    const gateVerdict = simulate(net, bytes);
     let onchain: Record<string, unknown> | null = null;
     if (src.onchain === '1' || src.onchain === true || src.onchain === 'true') {
-      if (cfg.mode !== 'chain') {
-        onchain = { available: false, reason: 'gateway is in simulated mode — no chain configured' };
-      } else {
-        try {
-          const verdict = await settlement.preview(s, bytes);
-          onchain = { available: true, verdict, agrees: verdict === e.verdict, via: `ClauseEscrow.previewVerdict(${s.id}) → ${s.processor}`, circuitStatus: cfg.circuits[s.template].status };
-        } catch (err: any) {
-          onchain = { available: false, reason: err?.shortMessage ?? err?.message ?? String(err) };
-        }
+      try {
+        const verdict = await settlement.preview(s, bytes);
+        onchain = { available: true, verdict, agrees: verdict === gateVerdict, via: `ClauseEscrow.previewVerdict(${s.id}) → ${s.processor}`, circuitStatus: cfg.circuits[s.template].status };
+      } catch (err: any) {
+        onchain = { available: false, reason: err?.shortMessage ?? err?.message ?? String(err) };
       }
     }
     res.json({
@@ -376,10 +374,18 @@ export function createApp(ctx: AppContext) {
       ignored: TEMPLATES[s.template].ignored,
       circuitId: s.circuitId,
       input: inputHex.toLowerCase(),
-      verdict: e.verdict,
+      verdict: gateVerdict,
       clauses: e.clauses,
       fields: e.fields,
-      engine: { id: 'clause-reference-model', kind: 'reference-model', note: 'Reference model of the PRD rule. Netlist simulation is partner-owned (TapeOut).' },
+      engine: {
+        id: 'clause-nand-netlist-sim',
+        kind: 'netlist-sim',
+        gates: net.stats.nand,
+        depth: net.stats.depth,
+        referenceVerdict: e.verdict,
+        agreesWithReference: gateVerdict === e.verdict,
+        note: `Simulated gate by gate on the Clause NAND netlist (${net.stats.nand} NAND2) — the same gates the escrow's processor evaluates on-chain when a buyer disputes.`,
+      },
       onchain,
     });
   }
@@ -397,12 +403,12 @@ export function createApp(ctx: AppContext) {
   app.post('/demo/fund', fundLimiter, async (req, res) => {
     const addr = req.body?.address;
     if (!isAddress(addr)) throw new HttpError(400, 'address required');
-    if (cfg.mode === 'chain' && !cfg.demo.funderPrivateKey) throw new HttpError(503, 'demo faucet not configured on this gateway');
+    if (!cfg.testToken) throw new HttpError(503, 'this gateway uses a real stablecoin — deposit into the escrow from your wallet');
     const amount = cfg.demo.fundAmount;
     const bal = await settlement.balanceOf(addr, cfg.token.address);
     if (bal >= amount * 3n) throw new HttpError(429, 'this demo agent already has enough demo funds');
     const { txHash } = await settlement.fund(getAddress(addr), amount);
-    res.json({ address: getAddress(addr), amount: amount.toString(), txHash, txUrl: settlement.txUrl(txHash), simulated: cfg.mode === 'simulated' });
+    res.json({ address: getAddress(addr), amount: amount.toString(), txHash, txUrl: settlement.txUrl(txHash), testToken: true });
   });
 
   async function sellerAdmin(path: string, body: unknown) {

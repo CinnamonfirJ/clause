@@ -10,6 +10,7 @@
     "node": "hardhat node",
     "deploy:local": "hardhat run scripts/deploy.cjs --network localhost",
     "deploy:xlayer": "hardhat run scripts/deploy.cjs --network xlayer",
+    "deploy:testnet": "hardhat run scripts/deploy.cjs --network xlayerTestnet",
     "verify:processor": "hardhat run scripts/verify-processor.cjs"
   },
   "devDependencies": {

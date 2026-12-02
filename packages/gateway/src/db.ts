@@ -1,9 +1,16 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import type { TemplateId, SignedVoucher, AttestationData } from '@clause/core';
+import type { TemplateId, SignedVoucher, AttestationData, Resolution } from '@clause/core';
 
-export type CallState = 'in_flight' | 'attested' | 'paid' | 'refunded' | 'reclaimed' | 'skipped';
+/**
+ * in_flight  voucher accepted, pot being opened (reserved off-chain only)
+ * open       price locked in the escrow pot, seller delivering
+ * claimed    seller signed Success; buyer may confirm or dispute until dispute_until
+ * paid / refunded  resolved on-chain (see resolution)
+ * error      the pot never opened — nothing was locked or charged
+ */
+export type CallState = 'in_flight' | 'open' | 'claimed' | 'paid' | 'refunded' | 'reclaimed' | 'error';
 
 export interface ServiceRow {
   id: string;
@@ -59,13 +66,20 @@ export interface CallRow {
   expectedVerdict: number | null;
   verdict: number | null;
   inputHex: string | null;
+  /** Last error talking to the escrow, if any. */
   skipReason: string | null;
+  /** The transaction that resolved the pot. */
   settleTx: string | null;
   settleAttempts: number;
   demoSession: string | null;
   createdAt: number;
   attestedAt: number | null;
   settledAt: number | null;
+  openTx: string | null;
+  claimTx: string | null;
+  disputeUntil: number | null;
+  resolution: Resolution | null;
+  disputed: boolean;
 }
 
 const SCHEMA = `
@@ -116,7 +130,7 @@ CREATE TABLE IF NOT EXISTS calls (
   service_id TEXT NOT NULL REFERENCES services(id),
   buyer TEXT NOT NULL,
   voucher TEXT NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('in_flight','attested','paid','refunded','reclaimed','skipped')),
+  state TEXT NOT NULL CHECK (state IN ('in_flight','open','claimed','paid','refunded','reclaimed','error')),
   attestation TEXT,
   response_body BLOB,
   response_status INTEGER,
@@ -131,16 +145,17 @@ CREATE TABLE IF NOT EXISTS calls (
   demo_session TEXT,
   created_at INTEGER NOT NULL,
   attested_at INTEGER,
-  settled_at INTEGER
+  settled_at INTEGER,
+  open_tx TEXT,
+  claim_tx TEXT,
+  dispute_until INTEGER,
+  resolution TEXT,
+  disputed INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS calls_state ON calls(state);
 CREATE INDEX IF NOT EXISTS calls_buyer ON calls(buyer);
 CREATE INDEX IF NOT EXISTS calls_service ON calls(service_id, state);
 CREATE INDEX IF NOT EXISTS calls_session ON calls(demo_session);
--- Simulated-mode ledger (mirrors ClauseEscrow storage). Unused in chain mode.
-CREATE TABLE IF NOT EXISTS sim_balances (account TEXT NOT NULL, token TEXT NOT NULL, amount TEXT NOT NULL, PRIMARY KEY (account, token));
-CREATE TABLE IF NOT EXISTS sim_withdrawals (account TEXT NOT NULL, token TEXT NOT NULL, amount TEXT NOT NULL, requested_at INTEGER NOT NULL, PRIMARY KEY (account, token));
-CREATE TABLE IF NOT EXISTS sim_call_status (call_id TEXT PRIMARY KEY, status INTEGER NOT NULL);
 `;
 
 function toCall(r: any): CallRow {
@@ -165,6 +180,11 @@ function toCall(r: any): CallRow {
     createdAt: r.created_at,
     attestedAt: r.attested_at,
     settledAt: r.settled_at,
+    openTx: r.open_tx,
+    claimTx: r.claim_tx,
+    disputeUntil: r.dispute_until,
+    resolution: r.resolution,
+    disputed: !!r.disputed,
   };
 }
 
@@ -267,10 +287,6 @@ export class Store {
   listServices(): ServiceRow[] {
     return this.db.prepare('SELECT * FROM services ORDER BY CAST(id AS INTEGER)').all().map(toService);
   }
-  nextSimServiceId(): string {
-    const r = this.db.prepare('SELECT MAX(CAST(id AS INTEGER)) AS m FROM services').get() as any;
-    return String((r?.m ?? 0) + 1);
-  }
 
   // ── quotes ──
   insertQuote(q: QuoteRow) {
@@ -299,7 +315,14 @@ export class Store {
     const r = this.db.prepare('SELECT * FROM calls WHERE call_id = ?').get(callId);
     return r ? toCall(r) : undefined;
   }
-  attestCall(callId: string, a: {
+  markOpen(callId: string, tx: string) {
+    this.db.prepare(`UPDATE calls SET state='open', open_tx=? WHERE call_id=? AND state='in_flight'`).run(tx, callId);
+  }
+  /** The pot never opened: nothing locked, nothing charged. */
+  markError(callId: string, reason: string) {
+    this.db.prepare(`UPDATE calls SET state='error', skip_reason=?, settled_at=? WHERE call_id=? AND state='in_flight'`).run(reason, nowSec(), callId);
+  }
+  recordDelivery(callId: string, a: {
     attestation: AttestationData;
     responseBody: Uint8Array | null;
     responseStatus: number;
@@ -310,44 +333,44 @@ export class Store {
   }) {
     this.db
       .prepare(
-        `UPDATE calls SET state='attested', attestation=?, response_body=?, response_status=?, response_type=?, failure_reason=?, expected_verdict=?, input_hex=?, attested_at=? WHERE call_id=? AND state='in_flight'`,
+        `UPDATE calls SET attestation=?, response_body=?, response_status=?, response_type=?, failure_reason=?, expected_verdict=?, input_hex=?, attested_at=? WHERE call_id=?`,
       )
       .run(JSON.stringify(a.attestation), a.responseBody, a.responseStatus, a.responseType, a.failureReason, a.expectedVerdict, a.inputHex, nowSec(), callId);
   }
-  markSettled(callId: string, state: 'paid' | 'refunded', verdict: number, inputHex: string, tx: string | null) {
+  markClaimed(callId: string, tx: string, disputeUntil: number) {
+    this.db.prepare(`UPDATE calls SET state='claimed', claim_tx=?, dispute_until=? WHERE call_id=? AND state='open'`).run(tx, disputeUntil, callId);
+  }
+  /** Idempotent: a pot resolves once; later reports of the same resolution change nothing. */
+  markResolved(callId: string, r: { resolution: Resolution; txHash: string | null; verdict?: number; inputHex?: string }) {
+    const paid = r.resolution === 'buyer-confirmed' || r.resolution === 'dispute-rejected' || r.resolution === 'window-elapsed';
+    const disputed = r.resolution === 'dispute-refunded' || r.resolution === 'dispute-rejected';
     this.db
-      .prepare(`UPDATE calls SET state=?, verdict=?, input_hex=?, settle_tx=?, settled_at=?, skip_reason=NULL WHERE call_id=?`)
-      .run(state, verdict, inputHex, tx, nowSec(), callId);
+      .prepare(
+        `UPDATE calls SET state=?, resolution=?, settle_tx=COALESCE(?, settle_tx), verdict=COALESCE(?, verdict), input_hex=COALESCE(?, input_hex),
+           disputed=?, settled_at=?, skip_reason=NULL
+         WHERE call_id=? AND state IN ('in_flight','open','claimed')`,
+      )
+      .run(paid ? 'paid' : 'refunded', r.resolution, r.txHash, r.verdict ?? null, r.inputHex ?? null, disputed ? 1 : 0, nowSec(), callId);
   }
-  markSkipped(callId: string, reason: string, terminal: boolean) {
-    this.db
-      .prepare(`UPDATE calls SET skip_reason=?, settle_attempts=settle_attempts+1, state=CASE WHEN ? THEN 'skipped' ELSE state END WHERE call_id=?`)
-      .run(reason, terminal ? 1 : 0, callId);
+  noteError(callId: string, reason: string) {
+    this.db.prepare(`UPDATE calls SET settle_attempts=settle_attempts+1, skip_reason=? WHERE call_id=?`).run(reason.slice(0, 300), callId);
   }
-  markReclaimed(callId: string, tx: string | null) {
-    this.db.prepare(`UPDATE calls SET state='reclaimed', settle_tx=COALESCE(?, settle_tx), settled_at=? WHERE call_id=?`).run(tx, nowSec(), callId);
-  }
-  bumpAttempt(callId: string, reason: string) {
-    this.db.prepare(`UPDATE calls SET settle_attempts=settle_attempts+1, skip_reason=? WHERE call_id=?`).run(reason, callId);
-  }
-  callsToSettle(limit: number, minExpiry: number): CallRow[] {
+  /** Claimed pots whose window ended, and open pots past their voucher expiry. */
+  callsDue(now: number, limit: number): CallRow[] {
     return this.db
-      .prepare(`SELECT * FROM calls WHERE state='attested' AND json_extract(voucher,'$.expiry') > ? ORDER BY created_at LIMIT ?`)
-      .all(minExpiry, limit)
+      .prepare(
+        `SELECT * FROM calls WHERE (state='claimed' AND dispute_until < ?) OR (state='open' AND json_extract(voucher,'$.expiry') < ?)
+         ORDER BY created_at LIMIT ?`,
+      )
+      .all(now, now, limit)
       .map(toCall);
   }
-  callsToReclaim(now: number, limit: number): CallRow[] {
-    return this.db
-      .prepare(`SELECT * FROM calls WHERE state IN ('in_flight','attested','skipped') AND json_extract(voucher,'$.expiry') < ? ORDER BY created_at LIMIT ?`)
-      .all(now, limit)
-      .map(toCall);
-  }
-  /** Σ price of this buyer's calls that are not yet resolved (escrow exposure). */
+  /** Σ price of this buyer's calls accepted but not yet locked on-chain (locked pots are already off its balance). */
   exposure(buyer: string, token: string): bigint {
     const rows = this.db
       .prepare(
         `SELECT s.price AS price FROM calls c JOIN services s ON s.id = c.service_id
-         WHERE c.buyer = ? AND lower(s.token) = lower(?) AND c.state IN ('in_flight','attested','skipped')`,
+         WHERE c.buyer = ? AND lower(s.token) = lower(?) AND c.state = 'in_flight'`,
       )
       .all(buyer.toLowerCase(), token) as any[];
     return rows.reduce((acc, r) => acc + BigInt(r.price), 0n);
@@ -399,6 +422,8 @@ export class Store {
       } else if (r.state === 'reclaimed') {
         reclaimed += n;
         refundVolume += price * BigInt(n);
+      } else if (r.state === 'error') {
+        calls -= n; // never locked, never charged
       } else pending += n;
     }
     const resolved = paid + refunded + reclaimed;

@@ -18,7 +18,7 @@ Fill these in only with real, verifiable values. **Do not** substitute local / s
 |---|---|---|
 | Refund tx (seller killed, zero human action) | explorer link | pending mainnet |
 | Payment tx | explorer link | pending mainnet |
-| Measured gas | `settleBatch(10)` = 655,815 gas (65,581/call) with the **DEV MOCK** processor on Hardhat. Real eval gas: pending partner (PRD §9 #2) | partial |
+| Measured gas | `settleBatch(10)` = 661,820 gas (66,182/call) with the **DEV MOCK** processor on Hardhat. Real eval gas: pending partner (PRD §9 #2) | partial |
 | Fork tests | `npm run test:e2e:chain` (local hardhat; fork of X Layer pending processor) | local ✅ |
 | Contract tests / invariants | `npm test -w @clause/contracts` — 30 passing incl. I1–I5 fuzz + 10,008 vectors | ✅ |
 | Live links | — | pending deploy |

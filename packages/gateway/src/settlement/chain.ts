@@ -1,12 +1,14 @@
 /**
- * CHAIN settlement — the deployed ClauseEscrow on X Layer (or a local hardhat node).
- * Verdicts come from whatever processor each service registered: the partner's TapeOut
- * processor in production, or the DEV MOCK processor on a local node.
+ * The deployed ClauseEscrow (X Layer, or a local hardhat node). Dispute verdicts come from each service's
+ * processor: NetlistProcessor (the Clause NAND circuits, evaluated gate by gate on-chain) or a TapeOut processor.
+ *
+ * All transactions from one key go through one queue that assigns nonces itself: they never collide,
+ * and a call that reverts at gas estimation consumes none (the next send re-reads the chain's count).
  */
-import { Contract, JsonRpcProvider, NonceManager, Wallet, type TypedDataDomain } from 'ethers';
-import { CLAUSE_ESCROW_ABI, clauseDomain, SKIP_REASONS } from '@clause/core';
-import type { CallRow, ServiceRow } from '../db.js';
-import type { ReclaimResult, SettleItem, SettleOutcome, Settlement } from './types.js';
+import { Contract, JsonRpcProvider, Wallet, type TransactionReceipt, type TypedDataDomain } from 'ethers';
+import { CLAUSE_ESCROW_ABI, clauseDomain, RESOLUTIONS, type AttestationData, type SignedVoucher } from '@clause/core';
+import type { ServiceRow } from '../db.js';
+import { ChainError, type PotView, type ResolvedEvent, type Settlement } from './types.js';
 
 const ERC20_ABI = [
   'function allowance(address owner, address spender) view returns (uint256)',
@@ -25,7 +27,7 @@ export interface ChainOptions {
   verdictSource: string;
 }
 
-function voucherTuple(v: CallRow['voucher']) {
+function voucherTuple(v: SignedVoucher) {
   return {
     callId: v.callId,
     buyer: v.buyer,
@@ -42,11 +44,12 @@ function voucherTuple(v: CallRow['voucher']) {
   };
 }
 
-function attestationTuple(a: NonNullable<CallRow['attestation']>) {
+function attestationTuple(a: AttestationData) {
   return {
     callId: a.callId,
     responseHash: a.responseHash,
     deliveredValue: a.deliveredValue,
+    sentAt: a.sentAt ?? 0,
     arrival: a.arrival,
     statusOK: a.statusOK,
     sellerSig: a.sellerSig || '0x',
@@ -54,32 +57,114 @@ function attestationTuple(a: NonNullable<CallRow['attestation']>) {
   };
 }
 
+/** Runs async jobs one at a time, in order. */
+class Queue {
+  private tail: Promise<unknown> = Promise.resolve();
+  run<T>(job: () => Promise<T>): Promise<T> {
+    const p = this.tail.then(job, job);
+    this.tail = p.catch(() => {});
+    return p;
+  }
+}
+
+/** A readable reason for a failed call: the escrow's custom error when there is one. */
+export function revertReason(e: any): string {
+  const name = e?.revert?.name;
+  if (name) return e.revert.args?.length ? `${name}(${e.revert.args.join(', ')})` : name;
+  return e?.shortMessage ?? e?.message ?? String(e);
+}
+
 export class ChainSettlement implements Settlement {
   readonly mode = 'chain' as const;
   readonly verdictSource: string;
   readonly provider: JsonRpcProvider;
   readonly escrow: Contract;
-  private readonly crank: NonceManager;
-  private readonly funder?: NonceManager;
+  private readonly crank: Wallet;
+  private readonly funder?: Wallet;
+  private readonly queues = new Map<string, Queue>();
+  private readonly nonces = new Map<string, number>();
   private approved = false;
 
   constructor(private readonly o: ChainOptions) {
     this.verdictSource = o.verdictSource;
-    this.provider = new JsonRpcProvider(o.rpcUrl, o.chainId, { staticNetwork: true });
-    this.crank = new NonceManager(new Wallet(o.crankKey, this.provider));
+    // cacheTimeout -1: ethers otherwise answers repeated identical calls (e.g. the nonce) from a 250 ms cache.
+    this.provider = new JsonRpcProvider(o.rpcUrl, o.chainId, { staticNetwork: true, pollingInterval: 1000, cacheTimeout: -1 });
+    this.crank = new Wallet(o.crankKey, this.provider);
     this.escrow = new Contract(o.escrow, CLAUSE_ESCROW_ABI as unknown as string[], this.crank);
-    if (o.funderKey) this.funder = new NonceManager(new Wallet(o.funderKey, this.provider));
+    if (o.funderKey) this.funder = new Wallet(o.funderKey, this.provider);
   }
 
   async assertReady() {
     const net = await this.provider.getNetwork();
     if (Number(net.chainId) !== this.o.chainId) throw new Error(`RPC chainId ${net.chainId} ≠ configured ${this.o.chainId}`);
     const code = await this.provider.getCode(this.o.escrow);
-    if (code === '0x') throw new Error(`no contract at ESCROW_ADDRESS ${this.o.escrow}`);
+    if (code === '0x') throw new Error(`no ClauseEscrow at ${this.o.escrow} — deploy first (npm run dev deploys locally)`);
   }
 
   domain(): TypedDataDomain {
     return clauseDomain(this.o.chainId, this.o.escrow);
+  }
+
+  /** Run `submit(nonce)` in `signer`'s queue with the next nonce; returns the broadcast transaction. */
+  private submit<T>(signer: Wallet, submit: (nonce: number) => Promise<T>): Promise<T> {
+    const key = signer.address;
+    if (!this.queues.has(key)) this.queues.set(key, new Queue());
+    return this.queues.get(key)!.run(async () => {
+      const nonce = this.nonces.get(key) ?? (await this.provider.getTransactionCount(key, 'pending'));
+      try {
+        const tx = await submit(nonce);
+        this.nonces.set(key, nonce + 1);
+        return tx;
+      } catch (e) {
+        this.nonces.delete(key); // re-read from the chain next time
+        throw e;
+      }
+    });
+  }
+
+  /** Send from `signer` through its queue, then wait for the receipt outside the queue. */
+  private async send(fn: string, args: unknown[], signer: Wallet = this.crank): Promise<TransactionReceipt> {
+    const contract = signer === this.crank ? this.escrow : (this.escrow.connect(signer) as Contract);
+    let tx;
+    try {
+      tx = await this.submit(signer, (nonce) => contract[fn](...args, { nonce }));
+    } catch (e) {
+      throw new ChainError(`${fn} failed: ${revertReason(e)}`, revertReason(e));
+    }
+    const rc = await tx.wait();
+    if (!rc || rc.status !== 1) throw new ChainError(`${fn} reverted`, 'reverted');
+    return rc;
+  }
+
+  private parse(rc: TransactionReceipt) {
+    const resolved = new Map<string, ResolvedEvent>();
+    const claimed = new Map<string, number>();
+    for (const log of rc.logs) {
+      let p;
+      try {
+        p = this.escrow.interface.parseLog(log);
+      } catch {
+        continue;
+      }
+      if (!p) continue;
+      const id = String(p.args.callId).toLowerCase();
+      if (p.name === 'Resolved') {
+        const prev = resolved.get(id);
+        resolved.set(id, { ...prev, callId: id, resolution: RESOLUTIONS[Number(p.args.resolution)] ?? 'none', txHash: rc.hash });
+      } else if (p.name === 'Adjudicated') {
+        const prev = resolved.get(id) ?? ({ callId: id, resolution: 'none', txHash: rc.hash } as ResolvedEvent);
+        resolved.set(id, { ...prev, verdict: Number(p.args.verdict) === 1 ? 1 : 0, inputHex: p.args.input });
+      } else if (p.name === 'Claimed') {
+        claimed.set(id, Number(p.args.disputeUntil));
+      }
+    }
+    return { resolved, claimed };
+  }
+
+  private one(rc: TransactionReceipt, callId: string): ResolvedEvent {
+    const ev = this.parse(rc).resolved.get(callId.toLowerCase());
+    if (!ev) throw new ChainError('no Resolved event in the receipt', 'no-event');
+    return ev;
   }
 
   async balanceOf(account: string, token: string) {
@@ -91,8 +176,65 @@ export class ChainSettlement implements Settlement {
     return { amount: BigInt(amount), requestedAt: Number(requestedAt) };
   }
 
-  async callStatus(callId: string) {
-    return Number(await this.escrow.callStatus(callId));
+  async open(v: SignedVoucher) {
+    const rc = await this.send('open', [voucherTuple(v)]);
+    return { txHash: rc.hash };
+  }
+
+  async claim(a: AttestationData) {
+    const rc = await this.send('claim', [attestationTuple(a)]);
+    const until = this.parse(rc).claimed.get(a.callId.toLowerCase());
+    if (until === undefined) throw new ChainError('no Claimed event in the receipt', 'no-event');
+    return { txHash: rc.hash, disputeUntil: until };
+  }
+
+  async reportFailure(callId: string, sig: string) {
+    return this.one(await this.send('reportFailure', [callId, sig]), callId);
+  }
+
+  async confirm(callId: string, sig: string) {
+    return this.one(await this.send('confirm', [callId, sig]), callId);
+  }
+
+  async dispute(callId: string, sig: string) {
+    return this.one(await this.send('dispute', [callId, sig]), callId);
+  }
+
+  async finalizeMany(callIds: string[]) {
+    if (!callIds.length) return [];
+    const rc = await this.send('finalizeMany', [callIds]);
+    return [...this.parse(rc).resolved.values()];
+  }
+
+  async resolvedSince(fromBlock: number) {
+    const toBlock = await this.provider.getBlockNumber();
+    if (toBlock <= fromBlock) return { events: [], toBlock: fromBlock };
+    const from = Math.max(fromBlock + 1, toBlock - 5000); // RPCs cap log ranges
+    const logs = await this.provider.getLogs({ address: this.o.escrow, fromBlock: from, toBlock });
+    const events: ResolvedEvent[] = [];
+    for (const log of logs) {
+      let p;
+      try {
+        p = this.escrow.interface.parseLog(log);
+      } catch {
+        continue;
+      }
+      if (!p) continue;
+      const id = String(p.args.callId ?? '').toLowerCase();
+      if (p.name === 'Resolved') {
+        const ev: ResolvedEvent = { callId: id, resolution: RESOLUTIONS[Number(p.args.resolution)] ?? 'none', txHash: log.transactionHash };
+        events.push(ev);
+      } else if (p.name === 'Adjudicated') {
+        const target = events.find((e) => e.callId === id && e.txHash === log.transactionHash);
+        if (target) Object.assign(target, { verdict: Number(p.args.verdict) === 1 ? 1 : 0, inputHex: p.args.input });
+      }
+    }
+    return { events, toBlock };
+  }
+
+  async pot(callId: string): Promise<PotView> {
+    const [status, p] = await Promise.all([this.escrow.callStatus(callId), this.escrow.getPot(callId)]);
+    return { status: Number(status), buyer: p.buyer, amount: BigInt(p.amount), disputeUntil: Number(p.disputeUntil), expiry: Number(p.expiry) };
   }
 
   async preview(service: ServiceRow, input: Uint8Array): Promise<0 | 1> {
@@ -100,58 +242,29 @@ export class ChainSettlement implements Settlement {
     return v === 1 ? 1 : 0;
   }
 
-  async settleBatch(items: SettleItem[]): Promise<SettleOutcome[]> {
-    const vs = items.map((i) => voucherTuple(i.call.voucher));
-    const as = items.map((i) => attestationTuple(i.call.attestation!));
-    const tx = await this.escrow.settleBatch(vs, as);
-    const rc = await tx.wait();
-    const txHash: string = rc.hash;
-    const adjudicated = new Map<string, { verdict: number; input: string }>();
-    const skipped = new Map<string, string>();
-    for (const log of rc.logs) {
-      let parsed;
-      try {
-        parsed = this.escrow.interface.parseLog(log);
-      } catch {
-        continue;
-      }
-      if (!parsed) continue;
-      if (parsed.name === 'Adjudicated') adjudicated.set(parsed.args.callId.toLowerCase(), { verdict: Number(parsed.args.verdict), input: parsed.args.input });
-      if (parsed.name === 'Skipped') skipped.set(parsed.args.callId.toLowerCase(), SKIP_REASONS[Number(parsed.args.reason)] ?? `reason-${parsed.args.reason}`);
-    }
-    return items.map(({ call }) => {
-      const id = call.callId.toLowerCase();
-      const adj = adjudicated.get(id);
-      if (adj) return { callId: call.callId, kind: 'settled', verdict: adj.verdict === 1 ? 1 : 0, inputHex: adj.input, txHash } as const;
-      return { callId: call.callId, kind: 'skipped', reason: skipped.get(id) ?? 'no-event', txHash } as const;
-    });
+  blockNumber() {
+    return this.provider.getBlockNumber();
   }
 
-  async reclaim(call: CallRow): Promise<ReclaimResult> {
-    const status = await this.callStatus(call.callId);
-    if (status !== 0) return { ok: false, txHash: null, alreadyResolved: { status } };
-    try {
-      const tx = await this.escrow.reclaim(call.callId, voucherTuple(call.voucher));
-      const rc = await tx.wait();
-      return { ok: true, txHash: rc.hash };
-    } catch (e: any) {
-      return { ok: false, txHash: null, error: e?.shortMessage ?? e?.message ?? String(e) };
-    }
+  async chainTime() {
+    const b = await this.provider.getBlock('latest');
+    return b ? b.timestamp : Math.floor(Date.now() / 1000);
   }
 
   async fund(account: string, amount: bigint) {
-    if (!this.funder) throw new Error('DEMO_FUNDER_PRIVATE_KEY not configured — chain-mode faucet disabled');
-    const token = new Contract(this.o.token, ERC20_ABI, this.funder);
-    const escrow = this.escrow.connect(this.funder) as Contract;
+    if (!this.funder) throw new Error('DEMO_FUNDER_PRIVATE_KEY not configured — faucet disabled');
+    const funder = this.funder;
     if (!this.approved) {
-      const owner = await this.funder.getAddress();
-      const allowance: bigint = await token.allowance(owner, this.o.escrow);
-      if (allowance < amount * 1000n) await (await token.approve(this.o.escrow, 2n ** 255n)).wait();
+      const token = new Contract(this.o.token, ERC20_ABI, funder);
+      const allowance: bigint = await token.allowance(funder.address, this.o.escrow);
+      if (allowance < amount * 1000n) {
+        const tx = await this.submit(funder, (nonce) => token.approve(this.o.escrow, 2n ** 255n, { nonce }));
+        await tx.wait();
+      }
       this.approved = true;
     }
-    const tx = await escrow.depositFor(account, this.o.token, amount);
-    const rc = await tx.wait();
-    return { txHash: rc.hash as string };
+    const rc = await this.send('depositFor', [account, this.o.token, amount], funder);
+    return { txHash: rc.hash };
   }
 
   txUrl(hash: string | null) {

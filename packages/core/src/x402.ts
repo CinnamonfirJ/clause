@@ -2,14 +2,16 @@
  * x402 wire format used by the Clause gateway, and a small buyer-agent client.
  *
  * x402 honesty (PRD §6): standard 402 → signed payload → response flow, with an
- * "exact"-shaped payment requirement plus a `clause` extension. Settlement is DEFERRED
- * to batch adjudication by ClauseEscrow. This is a disclosed deviation — Clause does
- * not claim full x402 spec compliance, and the "clause" scheme is not formally registered.
+ * "exact"-shaped payment requirement plus a `clause` extension. The payment is locked in a
+ * ClauseEscrow pot and released by the pot rules (seller failure → refund, buyer confirm → pay,
+ * buyer dispute → circuit, silence → pay after the window) instead of moving immediately.
+ * This is a disclosed deviation — Clause does not claim full x402 spec compliance.
  */
 import type { TypedDataDomain } from 'ethers';
 import { b64decode, b64encode, hash8, utf8 } from './hash.js';
-import { clauseDomain, SignedVoucher, signVoucher, VoucherData } from './eip712.js';
+import { CallAction, clauseDomain, SignedVoucher, signCallAction, signVoucher, VoucherData } from './eip712.js';
 import type { TemplateId } from './rules.js';
+import type { Resolution } from './escrow-abi.js';
 
 export const X402_VERSION = 2;
 export const HEADER_PAYMENT_REQUIRED = 'PAYMENT-REQUIRED';
@@ -17,7 +19,7 @@ export const HEADER_PAYMENT_SIGNATURE = 'PAYMENT-SIGNATURE';
 export const HEADER_PAYMENT_RESPONSE = 'PAYMENT-RESPONSE';
 
 export const X402_DEVIATION_NOTE =
-  'Exact-shaped requirement + clause extension; settlement is deferred to batch adjudication by ClauseEscrow (not immediate). Not a claim of full x402 compliance.';
+  'Exact-shaped requirement + clause extension; the payment is locked in a ClauseEscrow pot and released by its rules (not transferred immediately). Not a claim of full x402 compliance.';
 
 export interface PaymentRequirements {
   scheme: 'exact';
@@ -29,7 +31,7 @@ export interface PaymentRequirements {
   resource: string;
   description: string;
   mimeType: string;
-  extra: { settlement: 'deferred-batch'; deviation: string };
+  extra: { settlement: 'escrow-pot'; disputeWindow: number; deviation: string };
 }
 
 export interface ClauseExtension {
@@ -56,7 +58,9 @@ export interface ClauseExtension {
   tier: 1;
   escrow: string;
   chainId: number;
-  mode: 'simulated' | 'chain';
+  mode: 'chain';
+  /** Seconds the buyer has to confirm or dispute once the seller claims success. */
+  disputeWindow: number;
 }
 
 export interface PaymentRequiredBody {
@@ -76,13 +80,27 @@ export interface PaymentPayload {
 
 export type CallStatus = 'delivered' | 'failed';
 
+/** Where the call's pot stands (mirrors ClauseEscrow). */
+export type PotState = 'opening' | 'open' | 'claimed' | 'paid' | 'refunded' | 'reclaimed' | 'error';
+
 export interface PaymentResponse {
   success: boolean;
   callId: string;
   receiptURL: string;
   status: CallStatus;
-  settlement: 'pending';
-  /** Verdict predicted by the gateway's reference model. The circuit decides on settlement. */
+  pot: PotState;
+  resolution: Resolution | null;
+  /** Unix seconds; while the pot is claimed, the buyer may confirm or dispute until then. */
+  disputeUntil: number | null;
+  /** POST {sig} — buyer-signed Confirm / Dispute {callId}. The gateway relays it to the escrow. */
+  confirmURL: string;
+  disputeURL: string;
+  /** The seller-signed receipt the escrow holds (what a dispute is judged on). */
+  responseHash?: string;
+  deliveredValue?: number;
+  arrival?: number;
+  txHash?: string | null;
+  /** Verdict the circuit would return on this receipt (the gateway's own netlist run). */
   expectedVerdict: 0 | 1;
   failureReason?: string;
 }
@@ -134,6 +152,46 @@ export function checkQuote(ext: ClauseExtension): QuoteCheck {
   return { ok: problems.length === 0, problems, plaintextValue };
 }
 
+export interface DeliveryCheck {
+  ok: boolean;
+  problems: string[];
+  /** Value read from the delivered JSON, when it has a numeric `value`. */
+  value?: number;
+}
+
+/**
+ * Buyer-side check after delivery: does what arrived honour the terms the voucher committed to?
+ * Run it before confirming (pay) or disputing (the circuit judges the seller's signed receipt).
+ *   - the body hashes to the receipt's responseHash (what the seller signed is what arrived)
+ *   - Template E: the body is exactly the sealed quote
+ *   - Template B: the delivered value is within tolerance of the quote, and matches the signed value
+ *   - it arrived by deadline + grace
+ */
+export function checkDelivery(quote: ClauseExtension, body: Uint8Array, payment: PaymentResponse): DeliveryCheck {
+  const problems: string[] = [];
+  const h = hash8(body).toLowerCase();
+  if (payment.responseHash && h !== payment.responseHash.toLowerCase()) problems.push('the body does not hash to the seller-signed responseHash');
+  let value: number | undefined;
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(body));
+    if (parsed && typeof parsed.value === 'number') value = parsed.value;
+  } catch {
+    /* non-JSON body */
+  }
+  if (quote.template === 'E') {
+    if (h !== quote.sealedHash.toLowerCase()) problems.push('the bytes differ from the sealed quote');
+  } else {
+    const v = value ?? payment.deliveredValue;
+    if (v === undefined) problems.push('no delivered value to check');
+    else {
+      if (Math.abs(v - quote.quotedValue) > quote.tolerance) problems.push(`delivered ${v} is outside ${quote.quotedValue} ± ${quote.tolerance}`);
+      if (payment.deliveredValue !== undefined && value !== undefined && value !== payment.deliveredValue) problems.push('the body value differs from the seller-signed value');
+    }
+  }
+  if (payment.arrival !== undefined && payment.arrival > quote.deadline + quote.grace) problems.push(`arrived ${payment.arrival - quote.deadline - quote.grace} s after deadline + grace`);
+  return { ok: problems.length === 0, problems, value };
+}
+
 export interface BuyerSigner {
   getAddress(): Promise<string>;
   signTypedData(domain: TypedDataDomain, types: any, value: any): Promise<string>;
@@ -143,7 +201,8 @@ export type ClientEvent =
   | { type: 'quote'; quote: ClauseExtension; requirements: PaymentRequirements; check: QuoteCheck }
   | { type: 'rejected'; reason: string }
   | { type: 'signed'; voucher: SignedVoucher }
-  | { type: 'response'; status: number; payment?: PaymentResponse };
+  | { type: 'response'; status: number; payment?: PaymentResponse }
+  | { type: 'decided'; action: 'Confirm' | 'Dispute'; check: DeliveryCheck; payment?: PaymentResponse; error?: string };
 
 export interface ClauseFetchResult {
   status: number;
@@ -153,6 +212,8 @@ export interface ClauseFetchResult {
   quote?: ClauseExtension;
   voucher?: SignedVoucher;
   payment?: PaymentResponse;
+  /** The buyer's own verdict on the delivery and what it did about it (decide: 'auto'). */
+  decision?: { action: 'Confirm' | 'Dispute'; check: DeliveryCheck; payment?: PaymentResponse; error?: string };
   error?: string;
 }
 
@@ -165,6 +226,11 @@ export interface ClauseClientOptions {
   approve?: (quote: ClauseExtension, check: QuoteCheck) => boolean | Promise<boolean>;
   onEvent?: (e: ClientEvent) => void;
   extraHeaders?: Record<string, string>;
+  /**
+   * After a delivery: 'auto' checks it (checkDelivery) and immediately confirms (pay) or disputes (circuit);
+   * 'silent' does nothing, so the seller is paid when the dispute window ends. Default 'auto'.
+   */
+  decide?: 'auto' | 'silent';
 }
 
 let nonceCounter = 0n;
@@ -233,7 +299,7 @@ export class ClauseClient {
     const prHeader = second.headers.get(HEADER_PAYMENT_RESPONSE);
     const payment = prHeader ? decodeHeader<PaymentResponse>(prHeader) : undefined;
     emit({ type: 'response', status: second.status, payment });
-    return {
+    const result: ClauseFetchResult = {
       status: second.status,
       ok: second.ok,
       body,
@@ -242,5 +308,27 @@ export class ClauseClient {
       voucher,
       payment,
     };
+    if ((this.opts.decide ?? 'auto') === 'auto' && payment?.pot === 'claimed') {
+      const check = checkDelivery(quote, body, payment);
+      const action = check.ok ? 'Confirm' : 'Dispute';
+      const r = await this.act(quote, payment, action);
+      result.decision = { action, check, ...r };
+      emit({ type: 'decided', action, check, ...r });
+    }
+    return result;
+  }
+
+  /** Sign Confirm or Dispute for a claimed call and hand it to the gateway, which relays it to the escrow. */
+  async act(quote: Pick<ClauseExtension, 'chainId' | 'escrow'>, payment: Pick<PaymentResponse, 'callId' | 'confirmURL' | 'disputeURL'>, action: Extract<CallAction, 'Confirm' | 'Dispute'>) {
+    const f = this.opts.fetchImpl ?? fetch;
+    const sig = await signCallAction(this.opts.signer as any, clauseDomain(quote.chainId, quote.escrow), action, payment.callId);
+    const res = await f(action === 'Confirm' ? payment.confirmURL : payment.disputeURL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...(this.opts.extraHeaders ?? {}) },
+      body: JSON.stringify({ sig }),
+    });
+    const json = (await res.json().catch(() => ({}))) as any;
+    if (!res.ok) return { error: String(json?.error ?? `HTTP ${res.status}`) };
+    return { payment: json.payment as PaymentResponse | undefined };
   }
 }
