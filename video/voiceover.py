@@ -23,7 +23,7 @@ BLOCKS = [
     ("B2", "My agent calls", "My agent calls an exchange-rate API. The payment is held in escrow. The data arrives on time, and the seller gets paid. One cent."),
     ("B3", "Now the API", "Now the API goes down. Nobody clicks anything. PennyHound refunds me automatically, and the seller's bond pays me the price again. Failing costs the seller, not the buyer."),
     ("B4", "Every call gets", "Every call gets a receipt, with each step linked to its transaction on X Layer."),
-    ("B5", "I don't have", "You don't have to trust our server. This page reads directly from the chain: refund amount, recipient, seller not paid, bond paid out. All green."),
+    ("B5", "I don't have", "And you don't have to trust our server. This page reads directly from the chain: refund amount, recipient, seller not paid, bond paid out. All green."),
     ("B6", "Every API shows", "Every API shows its bond and an on-chain track record: paid, refunded, disputes lost."),
     ("B7", "PennyHound also", "PennyHound also evaluates ERC-8183 agent jobs. The circuit decides who gets paid, and no person can overrule it."),
     ("B8", "That's one", "x402 proves payment. PennyHound guards it until delivery. A guard dog for your agent's money."),
