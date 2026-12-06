@@ -41,6 +41,13 @@ export const CLAUSE_ESCROW_ABI = [
   'function WITHDRAW_DELAY() view returns (uint256)',
   'function MAX_VOUCHER_LIFETIME() view returns (uint32)',
   'function MAX_TRANSIT_SKEW() view returns (uint32)',
+  'function postBond(uint256 serviceId, uint256 amount)',
+  'function requestBondWithdraw(uint256 serviceId, uint256 amount)',
+  'function executeBondWithdraw(uint256 serviceId)',
+  'function bondOf(uint256 serviceId) view returns (uint256)',
+  'function bonded(address token) view returns (uint256)',
+  'function pendingBondWithdrawal(uint256 serviceId) view returns (uint256 amount, uint64 requestedAt)',
+  'function reputation(uint256 serviceId) view returns (tuple(uint64 paid, uint64 refunded, uint64 disputesWon, uint64 disputesLost, uint128 slashed))',
   'event ServiceRegistered(uint256 indexed serviceId, address indexed payee, address processor, uint256 circuitId, address signer, address gateway, address token, uint96 price, uint32 grace, uint16 feeBps)',
   'event Deposited(address indexed account, address indexed token, uint256 amount, address indexed from)',
   'event WithdrawRequested(address indexed account, address indexed token, uint256 amount, uint64 requestedAt)',
@@ -54,6 +61,10 @@ export const CLAUSE_ESCROW_ABI = [
   'event Claimed(bytes32 indexed callId, bytes8 responseHash, uint32 deliveredValue, uint32 arrival, uint32 disputeUntil)',
   'event Disputed(bytes32 indexed callId, address by)',
   'event Resolved(bytes32 indexed callId, uint8 resolution)',
+  'event BondPosted(uint256 indexed serviceId, address indexed from, uint256 amount, uint256 bond)',
+  'event BondWithdrawRequested(uint256 indexed serviceId, uint256 amount, uint64 requestedAt)',
+  'event BondWithdrawn(uint256 indexed serviceId, address indexed to, uint256 amount, uint256 bond)',
+  'event Slashed(bytes32 indexed callId, uint256 indexed serviceId, address buyer, uint256 amount, uint256 bondLeft)',
   'error AlreadyResolved()',
   'error UnknownService()',
   'error BadVoucherSig()',
@@ -68,7 +79,19 @@ export const CLAUSE_ESCROW_ABI = [
   'error DisputeWindowClosed()',
   'error NotFinalizable()',
   'error ProcessorCallFailed()',
+  'error NotPayee()',
   'error BadReceipt(uint8 reason)',
+  'error ZeroAddress()',
+  'error InvalidParam()',
+  'error NotAContract()',
+  'error LengthMismatch()',
+  'error BadInputLength()',
+  'error NothingPending()',
+  'error WithdrawLocked(uint256 unlocksAt)',
+  'error CallIdMismatch()',
+  'error NotExpired()',
+  'error ReentrancyGuardReentrantCall()',
+  'error SafeERC20FailedOperation(address token)',
 ] as const;
 
 /** Mirror of ClauseEscrow.Resolution: how a pot was decided. */
@@ -86,7 +109,7 @@ export type Resolution = (typeof RESOLUTIONS)[number];
 
 export const NETLIST_PROCESSOR_ABI = [
   'function register(bytes gates, uint32 output, string label) returns (uint256 circuitId)',
-  'function eval(uint256 circuitId, bytes input) view returns (uint8)',
+  'function eval(uint256 circuitId, bytes input) view returns (bytes)',
   'function circuit(uint256 circuitId) view returns (tuple(address data, uint32 gates, uint32 output))',
   'function netlistOf(uint256 circuitId) view returns (bytes gates, uint32 output)',
 ] as const;

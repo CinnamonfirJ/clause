@@ -1,4 +1,4 @@
-/** Typed client for the Clause gateway. Base URL: VITE_GATEWAY_URL, else same origin (dev proxy / single-process deploy). */
+/** Typed client for the PennyHound gateway. Base URL: VITE_GATEWAY_URL, else same origin (dev proxy / single-process deploy). */
 import type { Clause, FieldSpec, InputFields, TemplateId } from '@clause/core';
 
 export const GATEWAY: string = (import.meta.env.VITE_GATEWAY_URL ?? '').replace(/\/$/, '');
@@ -20,7 +20,7 @@ export async function api<T>(path: string, init?: { method?: string; json?: unkn
     });
   } catch (e: any) {
     if (e?.name === 'AbortError') throw e;
-    throw new ApiError(0, 'Cannot reach the Clause gateway. Is it running?');
+    throw new ApiError(0, 'Cannot reach the PennyHound gateway. Is it running?');
   }
   const text = await res.text();
   let body: any = null;
@@ -33,7 +33,7 @@ export async function api<T>(path: string, init?: { method?: string; json?: unkn
   return body as T;
 }
 
-export type CircuitStatus = 'netlist' | 'configured' | 'dev-mock' | 'reference-model' | 'pending-partner';
+export type CircuitStatus = 'tap02-local' | 'netlist' | 'configured' | 'dev-mock' | 'reference-model' | 'pending-partner';
 
 export interface GatewayConfig {
   mode: 'simulated' | 'chain';
@@ -44,9 +44,12 @@ export interface GatewayConfig {
   gatewayAddress: string;
   explorerUrl: string | null;
   verdictSource: string;
+  disputeWindow: number;
+  testToken: boolean;
+  chain: { name: string; local: boolean; rpcUrl: string | null; explorerUrl: string | null; deployBlock: number; processorKind: string };
   circuits: Record<TemplateId, { circuitId: string; processor: string; tapeoutUrl: string; status: CircuitStatus; name: string; rule: string; useCase: string; gateBudget: string }>;
   x402: { version: number; deviation: string };
-  demo: { sellerEmbedded: boolean; fundAmount: string; services: { fxSealed?: string; fxLive?: string }; faucet: boolean };
+  demo: { sellerEmbedded: boolean; fundAmount: string; services: { fxSealed?: string; fxLive?: string }; faucet: boolean; walletFreeRegistration: boolean };
   crankIntervalMs: number;
   voucherTtlSeconds: number;
   layout: FieldSpec[];
@@ -88,9 +91,22 @@ export interface Service {
   signer: string;
   gateway: string;
   source: 'demo' | 'seller';
+  /** Only exposed for the bundled demo seller (used by "Fill with a working example"). */
+  upstreamUrl?: string;
   endpoint: string;
   refundRate: number;
   stats: Stats;
+  /** Read from the escrow: the seller bond and its on-chain track record. */
+  trust: Trust | null;
+}
+
+export interface Trust {
+  bond: string;
+  paid: number;
+  refunded: number;
+  disputesWon: number;
+  disputesLost: number;
+  slashed: string;
 }
 
 export interface Account {
@@ -128,6 +144,8 @@ export interface SigCheck {
 
 export interface Receipt {
   callId: string;
+  /** The seller bond that compensated the buyer on a refund (read from the settlement tx). */
+  slash?: { amount: string; bondLeft: string } | null;
   mode: 'simulated' | 'chain';
   verdictSource: string;
   state: CallSummary['state'];
@@ -145,6 +163,18 @@ export interface Receipt {
   signatures: { voucher: SigCheck; seller: SigCheck | null; gateway: SigCheck | null };
   attestation: { callId: string; responseHash: string; deliveredValue: number; sentAt?: number; arrival: number; statusOK: boolean; sellerSig: string; gatewaySig: string } | null;
   tx: { hash: string; url: string | null } | null;
+  pot: {
+    state: string;
+    resolution: string | null;
+    disputed: boolean;
+    disputeUntil: number | null;
+    disputeWindow: number;
+    expiry: number;
+    open: { hash: string; url: string | null } | null;
+    claim: { hash: string; url: string | null } | null;
+    resolve: { hash: string; url: string | null } | null;
+    circuitVerdict: number | null;
+  };
   skipReason: string | null;
   timestamps: { created: number; attested: number | null; settled: number | null };
   links: { api: string; web: string };

@@ -7,13 +7,17 @@ import {IClauseProcessor} from "../interfaces/IClauseProcessor.sol";
 /// @notice Behavioural Solidity model of the PRD §4 rule templates so ClauseEscrow can be
 ///         developed and tested before the partner's TapeOut processor and circuit IDs exist.
 ///         It must never be deployed to X Layer mainnet (scripts/deploy.cjs refuses).
-///         Real verdicts come from the partner-owned processor; see docs/TAPE-X-INTEGRATION.md.
+///         Returns its verdict in the TAP-02 output shape (`bytes`, verdict = bit 0 of byte 0).
 contract MockRuleProcessor is IClauseProcessor {
     string public constant NOTICE = "DEV MOCK: behavioural model of the PRD rules, not a taped-out circuit";
     uint256 public constant CIRCUIT_E = 1; // Template E — Exact
     uint256 public constant CIRCUIT_B = 2; // Template B — Band
 
-    function eval(uint256 circuitId, bytes calldata input) external pure returns (uint8) {
+    function eval(uint256 circuitId, bytes calldata input) external pure returns (bytes memory) {
+        return abi.encodePacked(_verdict(circuitId, input));
+    }
+
+    function _verdict(uint256 circuitId, bytes calldata input) private pure returns (uint8) {
         require(input.length == 41, "MockRuleProcessor: input must be 41 bytes");
         bool statusOK = uint8(input[28]) == 1;
         uint256 arrival = uint32(bytes4(input[16:20]));

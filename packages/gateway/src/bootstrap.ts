@@ -4,6 +4,7 @@ import type { Config } from './config.js';
 import { nowSec, Store } from './db.js';
 import { Gateway } from './gateway.js';
 import { Crank } from './crank.js';
+import { Accounts } from './accounts.js';
 import { ChainSettlement } from './settlement/chain.js';
 import { DemoSeller } from './demo-seller/seller.js';
 import type { RateFeed } from './demo-seller/rates.js';
@@ -14,6 +15,7 @@ export interface AppContext {
   settlement: ChainSettlement;
   gateway: Gateway;
   crank: Crank;
+  accounts: Accounts;
   seller?: DemoSeller;
   attester: Wallet;
   demoServiceIds: { fxSealed?: string; fxLive?: string };
@@ -59,10 +61,13 @@ export async function createContext(cfg: Config, log: (m: string) => void = cons
   if (!gatewayKey) throw new Error('GATEWAY_PRIVATE_KEY is required (the service gateway address, funded with gas)');
   const attester = new Wallet(gatewayKey);
 
+  const status = cfg.circuits.E.status;
   const verdictSource =
-    cfg.circuits.E.status === 'netlist'
-      ? 'ClauseEscrow → NetlistProcessor: the Clause NAND circuit, evaluated gate by gate on-chain'
-      : 'ClauseEscrow → TapeOut processor (on-chain circuit eval)';
+    status === 'tap02-local'
+      ? 'ClauseEscrow → Tap02Processor: the Clause TAP-02 NAND netlist, evaluated gate by gate on-chain (Clause’s TAP-02 implementation, not the TapeOut processor)'
+      : status === 'netlist'
+        ? 'ClauseEscrow → NetlistProcessor: the Clause NAND circuit, evaluated gate by gate on-chain'
+        : 'ClauseEscrow → TapeOut processor (TAP-02 eval on X Layer)';
   const settlement = new ChainSettlement({
     rpcUrl: cfg.rpcUrl,
     chainId: cfg.chainId,
@@ -135,10 +140,12 @@ export async function createContext(cfg: Config, log: (m: string) => void = cons
 
   const gateway = new Gateway(cfg, store, settlement, attester);
   const crank = new Crank(store, settlement, log);
+  const accounts = new Accounts(store, cfg, log);
 
   return {
     cfg,
     store,
+    accounts,
     settlement,
     gateway,
     crank,

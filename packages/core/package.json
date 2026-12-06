@@ -11,7 +11,8 @@
     "typecheck": "tsc --noEmit -p .",
     "test": "node --import tsx --test test/*.test.ts",
     "vectors": "tsx scripts/gen-vectors.ts",
-    "netlists": "tsx scripts/gen-netlists.ts"
+    "netlists": "tsx scripts/gen-netlists.ts",
+    "tap02:live": "tsx scripts/tap02-live-check.ts"
   },
   "dependencies": {
     "ethers": "^6.13.4"

@@ -1,0 +1,21 @@
+{
+  "format": "TAP-02 netlist (TapeOutProtocol/TAPs)",
+  "templates": {
+    "E": {
+      "rule": "statusOK AND hashMatch AND arrival ≤ deadline + grace",
+      "nIn": 328,
+      "nOut": 1,
+      "records": 984,
+      "bytes": 6888,
+      "keccak256": "0x50a4785abc78c9c921718caaa7ef7bf9dd573c08187cb7891a6513240bddfd0e"
+    },
+    "B": {
+      "rule": "statusOK AND |delivered − quoted| ≤ tolerance AND arrival ≤ deadline + grace",
+      "nIn": 328,
+      "nOut": 1,
+      "records": 1566,
+      "bytes": 10962,
+      "keccak256": "0x12e0102526c660b865299fdbaa474ffb63dddfa6a29b69440d52c1105188e5a4"
+    }
+  }
+}

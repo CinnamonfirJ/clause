@@ -85,7 +85,15 @@ contract NetlistProcessor is IClauseProcessor {
     }
 
     /// @inheritdoc IClauseProcessor
-    function eval(uint256 circuitId, bytes calldata input) external view returns (uint8 verdict) {
+    /// @dev Returns one byte: bit 0 is the verdict (TAP-02 output packing). Input wiring inside this contract's own
+    ///      netlist format stays MSB-first per byte; the returned shape is what ClauseEscrow and TapeOut expect.
+    function eval(uint256 circuitId, bytes calldata input) external view returns (bytes memory outputs) {
+        uint8 verdict = _verdict(circuitId, input);
+        outputs = new bytes(1);
+        outputs[0] = bytes1(verdict);
+    }
+
+    function _verdict(uint256 circuitId, bytes calldata input) private view returns (uint8 verdict) {
         Circuit memory c = _circuits[circuitId];
         if (c.data == address(0)) revert UnknownCircuit(circuitId);
         if (input.length != INPUT_BYTES) revert BadInputLength();

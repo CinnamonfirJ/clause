@@ -5,6 +5,7 @@ import { GATEWAY, type Receipt, type SigCheck } from '../lib/api';
 import { formatAmount, short, time } from '../lib/format';
 import { href } from '../lib/router';
 import { ByteGrid, ByteLegend, CircuitChip, ClauseList, CopyButton, ErrorBox, FieldTable, Loading, Section, StatePill } from '../components';
+import { Lifecycle } from '../lifecycle';
 
 const FAIL_PHRASE: Record<string, string> = {
   statusOK: 'statusOK = 0',
@@ -16,19 +17,28 @@ const FAIL_PHRASE: Record<string, string> = {
 function headline(r: Receipt) {
   const failed = r.evaluation?.clauses.find((c) => !c.pass);
   const reason = failed ? { label: FAIL_PHRASE[failed.key] ?? failed.label } : undefined;
-  if (r.outcome === 'paid') return { cls: 'pay', big: '1', title: 'Paid: the seller delivered as promised', sub: 'Every clause held, so the circuit returned 1 and the escrow paid the seller.' };
-  if (r.outcome === 'refunded')
+  const res = r.pot?.resolution;
+  if (r.outcome === 'paid') {
+    if (res === 'dispute-rejected') return { cls: 'pay', big: '1', title: 'Paid: the circuit rejected the dispute', sub: 'The buyer disputed, but every clause held, so the on-chain circuit returned 1 and the escrow paid the seller.' };
+    if (res === 'window-elapsed') return { cls: 'pay', big: '1', title: 'Paid: no dispute in time', sub: 'The seller claimed success and the buyer did not dispute before the window closed, so the escrow paid the seller.' };
+    return { cls: 'pay', big: '✓', title: 'Paid: the buyer confirmed the delivery', sub: 'The buyer checked the data against the terms and confirmed, so the escrow paid the seller. No circuit needed.' };
+  }
+  if (r.outcome === 'refunded') {
+    if (res === 'dispute-refunded')
+      return { cls: 'refund', big: '0', title: 'Refunded: the circuit returned 0', sub: `The seller claimed success, the buyer disputed, and the on-chain circuit found ${reason?.label ?? 'a broken clause'} → refunded.` };
+    if (res === 'unreported') return { cls: 'refund', big: '↩', title: 'Refunded: nothing reported in time', sub: 'No receipt reached the escrow before the voucher expired, so the keeper refunded the pot.' };
     return {
       cls: 'refund',
-      big: '0',
-      title: 'Refunded: the circuit returned 0',
-      sub: r.delivery.failureReason
-        ? `${capitalize(r.delivery.failureReason)} → ${reason?.label ?? 'a clause failed'} → the buyer was refunded.`
-        : `${capitalize(reason?.label ?? 'a clause failed')} → the buyer was refunded.`,
+      big: '↩',
+      title: res === 'gateway-failed' ? 'Refunded: the seller never answered' : 'Refunded: the seller admitted failure',
+      sub: `${capitalize(r.delivery.failureReason ?? 'the call failed')} → a signed failure refunded the buyer at once. No circuit needed.`,
     };
+  }
   if (r.outcome === 'reclaimed') return { cls: 'refund', big: '↩', title: 'Reclaimed after timeout', sub: 'The voucher expired before anyone settled it, so the call was finalized as refunded. The buyer was never charged.' };
-  if (r.outcome === 'stuck') return { cls: 'pending', big: '…', title: 'Could not settle, so it will be reclaimed', sub: `Settlement skipped (${r.skipReason}). Once the voucher expires, the crank finalizes the call as refunded.` };
-  return { cls: 'pending', big: '…', title: 'Settling', sub: `Delivery is attested. The crank submits it to the escrow within seconds. Expected verdict: ${r.expectedVerdict ?? '—'}.` };
+  if (r.outcome === 'not-charged') return { cls: 'pending', big: '–', title: 'Not charged', sub: `${capitalize(r.delivery.failureReason ?? 'the payment could not be locked')}. Nothing left the buyer's balance.` };
+  if (r.state === 'claimed')
+    return { cls: 'pending', big: '…', title: 'Delivered — waiting for the buyer', sub: `The seller's signed receipt is on-chain. The buyer can confirm or dispute until ${time(r.pot?.disputeUntil)}; silence pays the seller.` };
+  return { cls: 'pending', big: '…', title: 'In progress', sub: 'The payment is locked in the escrow pot and the call is being delivered.' };
 }
 
 function capitalize(s: string) {
@@ -71,22 +81,29 @@ export function ReceiptPage({ callId }: { callId: string }) {
     <div className="stack">
       <div className="page-head" style={{ marginBottom: 8 }}>
         <div>
-          <div className="eyebrow">§ Receipt · {data.mode === 'simulated' ? 'simulated mode' : 'on-chain'}</div>
+          <div className="eyebrow">§ Receipt · on-chain escrow pot</div>
           <h1 className="mono" style={{ fontSize: 'clamp(16px, 2.4vw, 22px)', wordBreak: 'break-all' }}>{data.callId}</h1>
         </div>
         <div className="row">
           <StatePill state={data.state} verdict={data.expectedVerdict} />
           <CopyButton text={data.callId} label="Copy call ID" />
+          <a className="btn sm" href={href('/verify', { call: data.callId })}>
+            Verify on-chain →
+          </a>
         </div>
       </div>
 
-      <div className={`verdict ${h.cls}`} role="status">
+      <div className={`verdict ${h.cls}`} role="status" aria-live="polite">
         <div className="big" aria-hidden>{h.big}</div>
         <div>
           <h2>{h.title}</h2>
           <p>{h.sub}</p>
         </div>
       </div>
+
+      <Section mark="§0" title="What happened, step by step" aside={<span className="tiny muted">Every step with a tx is checked against the chain on the Verify page</span>}>
+        <Lifecycle receipt={data} />
+      </Section>
 
       <div className="grid-2 even">
         <Section mark="§1" title="Settlement">
@@ -113,30 +130,43 @@ export function ReceiptPage({ callId }: { callId: string }) {
               )}
             </dd>
             <dt>Processor</dt>
-            <dd className="addr">{data.mode === 'simulated' ? 'none (simulated)' : data.service.processor}</dd>
-            <dt>Verdict</dt>
+            <dd className="addr">{data.service.processor}</dd>
+            <dt>Circuit verdict</dt>
             <dd>
-              {data.verdict ?? '—'} <span className="muted small">({data.verdictSource})</span>
+              {data.pot?.disputed ? (data.pot.circuitVerdict ?? '…') : <span className="muted">not evaluated (no dispute)</span>}{' '}
+              {data.pot?.disputed && <span className="muted small">({data.verdictSource})</span>}
             </dd>
-            <dt>Transaction</dt>
+            <dt>Resolution</dt>
+            <dd>{data.pot?.resolution ?? <span className="muted">not resolved yet</span>}</dd>
+            {data.slash && (
+              <>
+                <dt>Seller bond</dt>
+                <dd data-testid="receipt-slash">
+                  <b style={{ color: 'var(--apricot)' }}>
+                    +{formatAmount(data.slash.amount, dec)} {data.token.symbol}
+                  </b>{' '}
+                  paid to the buyer from the seller's bond, on top of the refund{' '}
+                  <span className="muted small">({formatAmount(data.slash.bondLeft, dec)} left)</span>
+                </dd>
+              </>
+            )}
+            <dt>Final tx</dt>
             <dd>
-              {data.tx ? (
-                data.tx.url ? (
-                  <a className="addr" href={data.tx.url} target="_blank" rel="noreferrer">
-                    {short(data.tx.hash, 10, 8)} ↗
+              {data.pot?.resolve ? (
+                data.pot.resolve.url ? (
+                  <a className="addr" href={data.pot.resolve.url} target="_blank" rel="noreferrer">
+                    {short(data.pot.resolve.hash, 10, 8)} ↗
                   </a>
                 ) : (
-                  <span className="addr">{data.tx.hash}</span>
+                  <span className="addr">{data.pot.resolve.hash}</span>
                 )
-              ) : data.mode === 'simulated' ? (
-                <span className="muted">none: simulated ledger, no chain transaction</span>
               ) : (
                 <span className="muted">not yet settled</span>
               )}
             </dd>
             <dt>Timeline</dt>
             <dd className="small">
-              voucher {time(data.timestamps.created)} · attested {time(data.timestamps.attested)} · settled {time(data.timestamps.settled)}
+              voucher {time(data.timestamps.created)} · delivered {time(data.timestamps.attested)} · settled {time(data.timestamps.settled)}
             </dd>
           </dl>
         </Section>
@@ -145,7 +175,7 @@ export function ReceiptPage({ callId }: { callId: string }) {
           {data.evaluation ? <ClauseList clauses={data.evaluation.clauses} /> : <p className="muted">No delivery has been attested yet.</p>}
           {data.evaluation && (
             <p className="tiny muted" style={{ marginTop: 10 }}>
-              Explanation from the Clause reference model of the rule.{' '}
+              Explanation from the PennyHound reference model of the rule.{' '}
               {data.verdict !== null && data.verdict !== data.evaluation.verdict && <b style={{ color: 'var(--refund)' }}>It disagrees with the settled verdict. Report this.</b>}
             </p>
           )}
@@ -170,8 +200,14 @@ export function ReceiptPage({ callId }: { callId: string }) {
             <ByteLegend />
             <FieldTable fields={data.input.fields} template={data.service.template} valueDecimals={5} onHover={setHot} />
             <p className="tiny muted">
-              Emitted on-chain as <span className="mono">Adjudicated(callId, circuitId, verdict, input)</span>. Anyone can feed these bytes to the circuit and
-              check the verdict.
+              {data.pot?.disputed ? (
+                <>
+                  The escrow built these bytes on-chain from the signed terms and receipt and emitted them in{' '}
+                  <span className="mono">Adjudicated(callId, circuitId, verdict, input)</span>. Anyone can feed them to the circuit and check the verdict.
+                </>
+              ) : (
+                <>These are the bytes the circuit would see if the buyer disputed this call. No dispute happened, so no circuit ran.</>
+              )}
             </p>
           </div>
         </Section>

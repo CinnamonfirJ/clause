@@ -25,7 +25,9 @@ module.exports = {
     },
   },
   networks: {
-    hardhat: { chainId: 31337 },
+    // allowBlocksWithSameTimestamp: without it every automined block is ≥ 1 s after the previous one, so a burst of
+    // pot transactions pushes the local chain's clock minutes ahead of the wall clock.
+    hardhat: { chainId: 31337, allowBlocksWithSameTimestamp: true },
     localhost: { url: process.env.LOCAL_RPC_URL || 'http://127.0.0.1:8545', chainId: 31337 },
     xlayer: {
       url: process.env.XLAYER_RPC_URL || 'https://rpc.xlayer.tech',

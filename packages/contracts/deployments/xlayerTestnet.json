@@ -1,0 +1,87 @@
+{
+  "network": "xlayerTestnet",
+  "chainId": 1952,
+  "deployedAt": "2026-12-06T11:00:27.478Z",
+  "deployer": "0x1FDF7f658EeA6cB81fC85aC7Ca703505F24a2062",
+  "demoFunder": "0x1FDF7f658EeA6cB81fC85aC7Ca703505F24a2062",
+  "testToken": true,
+  "processorKind": "tap02-local",
+  "netlists": {
+    "E": "0x50a4785abc78c9c921718caaa7ef7bf9dd573c08187cb7891a6513240bddfd0e",
+    "B": "0x12e0102526c660b865299fdbaa474ffb63dddfa6a29b69440d52c1105188e5a4"
+  },
+  "deployBlock": 48096027,
+  "escrow": "0xe866e7d8Db7a3D5f05709FC9d1eb708fdD15e6F7",
+  "processor": "0x302AbCe08cB9231661067Ec343d414440Ea33729",
+  "token": "0x8080b36fdf68c1E00862029688Ed5bC7A68A3146",
+  "treasury": "0xa239c880fd9E78DD808D7368C7D8242d63a421A2",
+  "feeBps": 100,
+  "disputeWindow": 120,
+  "circuits": {
+    "E": "1",
+    "B": "2"
+  },
+  "services": {
+    "fxSealed": {
+      "id": "1",
+      "template": "E"
+    },
+    "fxLive": {
+      "id": "2",
+      "template": "B"
+    }
+  },
+  "gateway": "0x74bF628BDA32e664c7e4Cf052783ac3F3a6d7BF1",
+  "sellerSigner": "0x6B748342E0B9962Ab7B2439F347f59a25dC0700d",
+  "payee": "0x6B748342E0B9962Ab7B2439F347f59a25dC0700d",
+  "price": "10000",
+  "grace": 5,
+  "bond": "1000000",
+  "erc8183": {
+    "acp": "0x82469c0DDf84d548560E2d3e06169F719bCa6352",
+    "evaluator": "0x891AcA90C7d749bb957f777EE88AC0c1F22D752B",
+    "feeBps": 100,
+    "deployedAt": "2026-12-06T11:20:32.358Z",
+    "deployBlock": 48097195,
+    "demo": {
+      "provider": "0xcEc62053E2F06404F78e76F1838E1ED919881349",
+      "budget": "100000",
+      "bond": "2000000",
+      "jobs": [
+        {
+          "jobId": "1",
+          "label": "A (delivers what was promised)",
+          "status": "Completed",
+          "txs": {
+            "createJob": "0x6a18f50d97607f915a9889ca6ab3019376cfd0570bf449b3fedc12694709a7ca",
+            "setTerms": "0xaac412b1fae9e2d84dd4c2c12806a5dae0bf6423bfd5c9fbc986129c3dbc4a59",
+            "setBudget": "0xc4afe22ab06144a99cfefaec66698b71e3c0797630df8a46057248d1b9d06deb",
+            "fund": "0x07a7669081e8eb984cc517c1219ed0137b510223eba05ee330ffe18ea7763c7e",
+            "submit": "0xfe915474a124be3ed2063ed8c95b0e5a51d2e06b939af2761d759f74db8e6136",
+            "evaluate": "0xcbb07cd333d844f7e943c63b52d0f37513afaf5f72a260dfea301537cee0c9c4"
+          }
+        },
+        {
+          "jobId": "2",
+          "label": "B (delivers something else)",
+          "status": "Rejected",
+          "txs": {
+            "createJob": "0x9fbc714c1bb1aea0ed163d0c8a02d6c7a71de20f8a6cc52d95d7fe35426e3b7e",
+            "setTerms": "0xa3b555053006be8d37ca41215bd5f61c7534020a8b176546e9ce9aff62f527b5",
+            "setBudget": "0x94ea2090c14532498dc1efb9d809a1583ad7327847cbdf1564584a0f7441bf4e",
+            "fund": "0x922ed9399f887a61d39c9cc18cb4646533bbb09ade7888082f782e66a62a5638",
+            "submit": "0x16deeff9b6f55b055a7e5744456a45e4bd1feb7d9131a77df1a42ab37a1cd2d7",
+            "evaluate": "0xa44eab8d873a36027617db001efa606e9805a02857f9400a3184467d9337d95f"
+          }
+        }
+      ],
+      "reputation": {
+        "completed": "1",
+        "rejected": "1",
+        "expired": "0",
+        "slashed": "100000"
+      },
+      "bondLeft": "1900000"
+    }
+  }
+}

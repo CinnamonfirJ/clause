@@ -11,15 +11,16 @@
  * Optional: LIMIT=1000 to run a subset; ESCROW_ADDRESS=0x… to go through ClauseEscrow.previewVerdict
  * (SERVICE_ID_E / SERVICE_ID_B) instead of calling the processor directly.
  *
- * [VERIFY] Assumes eval(uint256,bytes) returns a uint8-compatible word. If the real ABI differs,
- * adapt PROCESSOR_ABI below AND ClauseEscrow._eval.
+ * ABI (TAP-02 §6, confirmed against the live X Layer processor): eval(uint256 id, bytes inputs) returns (bytes);
+ * the Clause verdict is output 0 = bit 0 of the first returned byte (ClauseEscrow._eval reads it the same way).
  */
 const fs = require('fs');
 const path = require('path');
 const hre = require('hardhat');
 const { ethers } = hre;
 
-const PROCESSOR_ABI = ['function eval(uint256 circuitId, bytes input) view returns (uint8)'];
+const PROCESSOR_ABI = ['function eval(uint256 circuitId, bytes input) view returns (bytes)'];
+const verdictOf = (hex) => (hex.length >= 4 ? parseInt(hex.slice(2, 4), 16) & 1 : 0);
 const VECTORS = path.join(__dirname, '..', '..', 'core', 'vectors', 'vectors.json');
 
 async function main() {
@@ -46,7 +47,7 @@ async function main() {
       label = `processor @ ${address} on ${hre.network.name}`;
     }
     const proc = new ethers.Contract(address, PROCESSOR_ABI, ethers.provider);
-    call = (v) => proc.eval(circuits[v.template], v.input);
+    call = async (v) => verdictOf(await proc.eval(circuits[v.template], v.input));
   }
 
   console.log(`checking ${vectors.length} vectors against ${label}`);

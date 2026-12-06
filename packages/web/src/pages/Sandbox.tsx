@@ -227,12 +227,20 @@ export function Sandbox() {
     <>
       <div className="page-head">
         <div>
-          <div className="eyebrow">§ Sandbox · {cfg?.mode === 'chain' ? `chain ${cfg.chainId}` : 'simulated mode, no wallet'}</div>
+          <div className="eyebrow">§ Sandbox · {cfg?.chain?.name ?? '…'}{cfg?.testToken ? ' · test token, no wallet' : ''}</div>
           <h1>Kill the seller. Watch the refund land.</h1>
           <p className="lede">
-            A real x402 agent runs in your browser with a throwaway key. It pays for live FX rates, signing a voucher for each call. Halfway through,
-            the seller's API dies. Nobody touches anything, and the circuit refunds every failed call.
+            A real x402 agent runs in your browser with a throwaway key. Each call locks its price in an on-chain escrow pot, then the agent checks the
+            data and confirms or disputes. Halfway through, the seller's API dies: nobody touches anything, and a signed failure refunds every pot it
+            leaves behind.
           </p>
+          {cfg && (
+            <p className="tiny muted" style={{ marginTop: 6 }}>
+              {cfg.testToken
+                ? `Real transactions on ${cfg.chain.name}, paid in a test token (${cfg.token.symbol}) — no real money. Every call can be checked on the Verify page.`
+                : `Real transactions on ${cfg.chain.name} in ${cfg.token.symbol}.`}
+            </p>
+          )}
         </div>
         <Stopwatch />
       </div>
@@ -260,7 +268,7 @@ export function Sandbox() {
                 </button>
                 {acct && BigInt(acct.reserved) > 0n && (
                   <p className="tiny muted" style={{ marginTop: 6 }}>
-                    {formatAmount(acct.reserved, dec)} reserved for calls awaiting the circuit's verdict
+                    {formatAmount(acct.reserved, dec)} locked in escrow pots for calls still in progress
                   </p>
                 )}
               </li>
@@ -365,6 +373,9 @@ export function Sandbox() {
                 <div className="row">
                   <a className="btn sm" href={href(`/receipt/${firstRefund.callId}`)}>
                     Open refund receipt →
+                  </a>
+                  <a className="btn sm ghost" href={href('/verify', { call: firstRefund.callId })}>
+                    Verify on-chain
                   </a>
                   <a className="btn sm ghost" href={href('/rules', { callId: firstRefund.callId, service: firstRefund.server?.serviceId })}>
                     Test the rule

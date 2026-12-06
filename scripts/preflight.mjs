@@ -42,7 +42,9 @@ const section = (t) => console.log(`\n${t}`);
 
 const MIN_GAS = 10n ** 16n; // 0.01 native token
 const VECTORS = JSON.parse(readFileSync(join(ROOT, 'packages/core/vectors/vectors.json'), 'utf8')).vectors.filter((v) => v.mandatory);
-const PROCESSOR_ABI = ['function eval(uint256 circuitId, bytes input) view returns (uint8)', 'function NOTICE() view returns (string)'];
+// TAP-02 §6 (confirmed against the live X Layer processor): eval returns packed outputs; the verdict is bit 0 of byte 0.
+const PROCESSOR_ABI = ['function eval(uint256 circuitId, bytes input) view returns (bytes)', 'function NOTICE() view returns (string)'];
+const verdictOf = (outputsHex) => (outputsHex.length >= 4 ? parseInt(outputsHex.slice(2, 4), 16) & 1 : 0);
 const TOKEN_ABI = ['function symbol() view returns (string)', 'function decimals() view returns (uint8)', 'function balanceOf(address) view returns (uint256)'];
 const ESCROW_ABI = [
   'function MAX_TRANSIT_SKEW() view returns (uint32)',
@@ -120,8 +122,8 @@ async function processorChecks(provider, processor, circuits) {
   let agree = 0;
   for (const v of VECTORS) {
     try {
-      const got = Number(await p.eval(circuits[v.template], v.input));
-      if ((got === 1 ? 1 : 0) === v.expect) agree++;
+      const got = verdictOf(await p.eval(circuits[v.template], v.input));
+      if (got === v.expect) agree++;
       else bad(`processor disagrees on "${v.name}": got ${got}, expected ${v.expect}`);
     } catch (e) {
       bad(`processor eval failed on "${v.name}" (${e.shortMessage ?? e.message}) — check the eval ABI (TAPE-X-INTEGRATION §3.1)`);
@@ -181,7 +183,7 @@ if (phase === 'deploy') {
   }
 } else {
   section('Deployment');
-  if (env.SETTLEMENT_MODE !== 'chain') bad(`SETTLEMENT_MODE must be "chain" (got ${env.SETTLEMENT_MODE ?? 'unset'})`);
+  if (env.SETTLEMENT_MODE && env.SETTLEMENT_MODE !== 'chain') bad(`SETTLEMENT_MODE=${env.SETTLEMENT_MODE} is no longer supported; remove it`);
   let dep = null;
   if (!env.DEPLOYMENT_FILE) bad('DEPLOYMENT_FILE is not set');
   else {

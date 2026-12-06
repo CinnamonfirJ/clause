@@ -1,4 +1,4 @@
-import { Fragment, type CSSProperties, type ReactNode } from 'react';
+import { Fragment, useState, type CSSProperties, type ReactNode } from 'react';
 import { TEMPLATES } from '@clause/core';
 import { useApi, useConfig } from '../lib/hooks';
 import type { Stats } from '../lib/api';
@@ -10,15 +10,16 @@ const TRUST = [
   ['Circuit', 'the verdict', 'No — sealed, public, replayable'],
   ['Escrow', 'custody, routing', 'No — no owner, no admin path'],
   ['Seller signature', 'response hash + delivered value', 'No — gateway cannot forge'],
-  ['Gateway', 'arrival time, statusOK', 'Partly — arrival must sit within ±3 s of the seller-signed send time; it can still claim a failure (refund only). Roadmap: TLS attestation'],
+  ['Gateway', 'arrival time, statusOK', 'Partly — arrival must sit within ±3 s of the seller-signed send time; it can still claim a failure before the seller claims success (refund only). Roadmap: TLS attestation'],
   ['Buyer voucher', 'commitment terms', 'No — gateway cannot swap terms'],
+  ['Buyer decision', 'confirm or dispute', 'No — a dispute goes to the circuit, and a false dispute of good data pays the seller'],
 ];
 
 const HOW: [string, string][] = [
   ['The quote is sealed', "The gateway answers 402 with the seller's exact quoted bytes in plaintext and their hash. The agent reads the value before it signs."],
-  ['The buyer signs the terms', "An EIP-712 voucher commits hash, value, tolerance and deadline. The gateway can't change them afterwards."],
-  ['The seller signs the delivery', 'The seller signs the hash and value of what it actually sent. The gateway stamps arrival time and status.'],
-  ['The circuit decides', '41 bytes go into an immutable TapeOut circuit. 1 pays the seller. 0 refunds the buyer. Anyone can replay it.'],
+  ['The payment is locked', 'An EIP-712 voucher commits hash, value, tolerance and deadline, and locks the price in an on-chain escrow pot for this one call.'],
+  ['The seller signs the outcome', 'Delivered: the seller signs the hash and value it sent. Failed or silent: a signed failure refunds the buyer at once.'],
+  ['Disputes go to the circuit', 'The buyer confirms (seller paid) or disputes. A dispute feeds 41 bytes to a public NAND circuit: 1 pays, 0 refunds. Anyone can replay it.'],
 ];
 
 export function Landing() {
@@ -40,9 +41,9 @@ export function Landing() {
             An agent's money is gone <em>the instant it's sent.</em>
           </h1>
           <p className="lede reveal d2">
-            When an AI agent pays an API and the API dies, returns garbage, or answers late, nobody gives the money back. Clause holds each payment in
-            escrow until a public, taped-out circuit decides: <b>delivered as promised → seller paid; not → buyer refunded.</b> No support ticket. No
-            company in the loop.
+            When an AI agent pays an API and the API dies, returns garbage, or answers late, nobody gives the money back. PennyHound locks each payment in an
+            on-chain escrow pot, and rules fixed before the payment decide where it goes: <b>delivered as promised → seller paid; not → buyer refunded.</b>{' '}
+            Disputes are settled by a public NAND circuit, not a support desk.
           </p>
           <div className="cta reveal d3">
             <a className="btn big" href="#/sandbox">
@@ -92,6 +93,8 @@ export function Landing() {
         {stats.error && <p className="small muted" style={{ marginTop: 8 }}>Stats unavailable: {stats.error.message}</p>}
       </Reveal>
 
+      <Economics />
+
       <section className="section">
         <SectionHead idx="01" label="Process" title="How a call is judged">
           Four signatures, one sealed circuit. Every step is committed before the next party can act, so nobody can rewrite the terms after the fact.
@@ -111,7 +114,8 @@ export function Landing() {
 
       <section className="section">
         <SectionHead idx="02" label="Rules" title="Two rule templates">
-          Each template is a fixed, taped-out circuit. Sellers pick one at registration; the rule can't drift after a buyer has paid.
+          Each template is a fixed NAND circuit in TapeOut’s TAP-02 netlist format. Sellers pick one at registration; the rule can't drift after a buyer
+          has paid.
         </SectionHead>
         <div className="template-cards">
           {(['E', 'B'] as const).map((t, i) => (
@@ -172,9 +176,53 @@ export function Landing() {
       </section>
 
       <section className="section">
-        <SectionHead idx="04" label="Disclosure" title="Honest about x402" />
+        <SectionHead idx="04" label="Who it's for" title="Built for the APIs agents will pay for">
+          Small and medium API businesses that sell per call, starting where a failed call is expensive and trust is thin. These are the use cases PennyHound is
+          designed for, not customers.
+        </SectionHead>
+        <div className="audience">
+          {AUDIENCE.map(([t, p], i) => (
+            <Reveal key={t} delay={i * 0.06}>
+              <div className="card card-pad">
+                <b>{t}</b>
+                <p className="small muted" style={{ marginTop: 6 }}>{p}</p>
+              </div>
+            </Reveal>
+          ))}
+        </div>
+      </section>
+
+      <section className="section">
+        <SectionHead idx="05" label="Business" title="How PennyHound makes money">
+          What is in the contracts today, and what is a proposal. Nothing on this page is revenue or traction data.
+        </SectionHead>
+        <div className="grid-2 even">
+          <div className="card card-pad">
+            <span className="pill pay">implemented</span>
+            <h3 style={{ marginTop: 10 }}>Protocol fee on paid calls</h3>
+            <p className="small muted" style={{ marginTop: 6 }}>
+              The escrow sends a fixed fee (1% in this deployment, set immutably at deployment, max 10%) of every <i>paid</i> call to a treasury. Refunded calls pay no fee, so PennyHound only earns when sellers deliver.
+            </p>
+          </div>
+          <div className="card card-pad">
+            <span className="pill pending">proposed</span>
+            <h3 style={{ marginTop: 10 }}>“Provably Refundable” listings</h3>
+            <p className="small muted" style={{ marginTop: 6 }}>
+              Sellers pay a flat monthly fee (for example $9) for a verified listing and the badge, so agents can pick refund-backed APIs first. The badge
+              and its on-chain check work today; there is no billing in this build.
+            </p>
+          </div>
+        </div>
+        <Reveal as="p" className="small muted" y={12}>
+          Beyond refunds: the same pattern (sealed terms, signed evidence, a public circuit) is a deterministic SLA layer for any machine-to-machine
+          service: uptime, latency, data freshness, delivery windows.
+        </Reveal>
+      </section>
+
+      <section className="section">
+        <SectionHead idx="06" label="Disclosure" title="Honest about x402" />
         <Reveal className="notice" y={16}>
-          Clause uses the standard x402 flow (402 → signed payload → response) with an <code>exact</code>-shaped payment requirement and a{' '}
+          PennyHound uses the standard x402 flow (402 → signed payload → response) with an <code>exact</code>-shaped payment requirement and a{' '}
           <code>clause</code> extension. Settlement is deferred to batch adjudication by the escrow, so this is a disclosed deviation, not a claim of full
           x402 spec compliance.
         </Reveal>
@@ -193,6 +241,51 @@ export function Landing() {
         </div>
       </Reveal>
     </>
+  );
+}
+
+const AUDIENCE: [string, string][] = [
+  ['FX & financial data', 'Live rates such as USD/NGN, where a stale or drifted number costs the agent real money. Template B: within tolerance, on time.'],
+  ['KYC & identity checks', 'Per-lookup verification APIs. If the check never comes back, the agent should not pay for it. Signed failure → instant refund.'],
+  ['Airtime & telecom', 'Top-up and messaging APIs sold per request across African networks, where retries and timeouts are routine.'],
+  ['Sealed lookups & files', 'Fixed answers committed at quote time. Template E: exactly the sealed bytes, or a refund.'],
+  ['Agent marketplaces', 'Platforms reselling third-party APIs to agents can offer refund guarantees without holding customer funds themselves.'],
+  ['Any per-call API', 'Seller console: pick a template, set price, deadline and tolerance, embed the badge.'],
+];
+
+/** Illustrative only — the user's own numbers, not measured data. */
+function Economics() {
+  const [calls, setCalls] = useState(1_000_000);
+  const [failPct, setFailPct] = useState(1);
+  const [price, setPrice] = useState(0.01);
+  const failed = Math.round((calls * failPct) / 100);
+  const lost = failed * price;
+  const num = (v: string, d: number) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : d);
+  return (
+    <section className="section">
+      <SectionHead idx="00" label="The problem in numbers" title="What failed calls cost an agent">
+        An illustrative scenario, not customer data. Change the numbers to your own.
+      </SectionHead>
+      <div className="econ card">
+        <div>
+          <label className="k" htmlFor="econ-calls">Paid calls / month</label>
+          <input id="econ-calls" inputMode="numeric" value={calls} onChange={(e) => setCalls(Math.floor(num(e.target.value, calls)))} />
+        </div>
+        <div>
+          <label className="k" htmlFor="econ-fail">Failure rate (%)</label>
+          <input id="econ-fail" inputMode="decimal" value={failPct} onChange={(e) => setFailPct(Math.min(100, num(e.target.value, failPct)))} />
+        </div>
+        <div>
+          <label className="k" htmlFor="econ-price">Price per call ($)</label>
+          <input id="econ-price" inputMode="decimal" value={price} onChange={(e) => setPrice(num(e.target.value, price))} />
+        </div>
+        <div aria-live="polite">
+          <div className="k">Lost without refunds</div>
+          <div className="v" style={{ color: 'var(--refund)' }}>${lost.toLocaleString('en-US', { maximumFractionDigits: 2 })}/mo</div>
+          <div className="tiny muted">{failed.toLocaleString('en-US')} failed calls, paid for and never refunded</div>
+        </div>
+      </div>
+    </section>
   );
 }
 
@@ -216,15 +309,15 @@ const STACK = ['x402', 'X Layer', 'EIP-712 vouchers', 'TapeOut circuits', '41-by
 const LOG: [string, string, boolean?][] = [
   ['call', '0x9f3c…a1e2'],
   ['service', 'FX live rate · Template B'],
-  ['quoted', 'EURUSD 1.08320 ± 5 bps'],
+  ['quoted', 'USDNGN 1,358.94 ± 5 bps'],
+  ['price locked', '0.01 in escrow pot'],
   ['seller', 'connection dropped', true],
-  ['statusOK', '0', true],
-  ['circuit verdict', '0', true],
+  ['outcome', 'gateway-signed failure', true],
   ['human action', 'none'],
 ];
 const NODES = ['Buyer', 'Seller', 'Gateway', 'Circuit'];
 
-/** Hero panel: a scripted adjudication that replays every 11 s — Conduit's live "agent run" card, Clause edition. */
+/** Hero panel: a scripted adjudication that replays every 11 s — Conduit's live "agent run" card, PennyHound edition. */
 function LiveVerdict() {
   const run = useCycle(11000);
   return (
@@ -260,7 +353,7 @@ function LiveVerdict() {
         ))}
         <div className="evalbar" aria-hidden>
           <span className="lbl">
-            evaluating 41 bytes<span className="caret" />
+            refunding pot<span className="caret" />
           </span>
           <span className="track"><i /></span>
         </div>

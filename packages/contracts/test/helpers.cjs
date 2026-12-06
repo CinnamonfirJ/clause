@@ -1,5 +1,5 @@
 const { ethers } = require('hardhat');
-const { registerNetlists } = require('../scripts/netlist-lib.cjs');
+const { registerNetlists, tapeoutNetlists } = require('../scripts/netlist-lib.cjs');
 
 const VOUCHER_TYPES = {
   Voucher: [
@@ -72,7 +72,10 @@ async function deployFixture(opts = {}) {
   const usd = await (await ethers.getContractFactory('MockUSD')).deploy();
   let proc;
   let circuits = { E: 1n, B: 2n };
-  if (opts.netlist) {
+  if (opts.tap02) {
+    proc = await (await ethers.getContractFactory('Tap02Processor')).deploy();
+    circuits = await tapeoutNetlists(proc);
+  } else if (opts.netlist) {
     proc = await (await ethers.getContractFactory('NetlistProcessor')).deploy();
     circuits = await registerNetlists(proc);
   } else {

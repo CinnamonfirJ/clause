@@ -10,6 +10,10 @@ import {
   netlistFor,
   simulate,
   TEMPLATES,
+  toTap02,
+  decodeTap02,
+  evalTap02,
+  tap02Verdict,
   type FieldSpec,
   type InputFields,
   type TemplateId,
@@ -62,6 +66,29 @@ function FieldEditor({ spec, fields, onChange }: { spec: FieldSpec; fields: Inpu
   );
 }
 
+function EvalRow({ label, where, v, base, pending, error }: { label: string; where: string; v: number | null; base: number; pending?: boolean; error?: string }) {
+  const agrees = v !== null && v === base;
+  return (
+    <tr>
+      <td>
+        <div>{label}</div>
+        <div className="tiny muted">{where}</div>
+      </td>
+      <td className="mono" style={{ whiteSpace: 'nowrap', textAlign: 'right' }}>
+        {v !== null ? (
+          <>
+            <b>{v}</b> <span className={`pill ${agrees ? 'pay' : 'refund'}`}>{agrees ? 'agrees' : 'DISAGREES'}</span>
+          </>
+        ) : pending ? (
+          <span className="pill pending">checking…</span>
+        ) : (
+          <span className="tiny muted">{error ?? '—'}</span>
+        )}
+      </td>
+    </tr>
+  );
+}
+
 export function RuleTester({ params }: { params: URLSearchParams }) {
   const cfg = useConfig().data;
   const services = useApi<{ services: Service[] }>('/v1/services');
@@ -105,6 +132,17 @@ export function RuleTester({ params }: { params: URLSearchParams }) {
     const net = netlistFor(template);
     return { verdict: simulate(net, bytes), nand: net.stats.nand };
   }, [template, bytes]);
+  // The TAP-02 netlist bytes (what TapeOut takes), evaluated with TAP-02 semantics (LSB-first packing).
+  const tapCircuit = useMemo(() => {
+    const c = toTap02(netlistFor(template));
+    return { c, els: decodeTap02(c.netlist, c.nIn, c.nOut) };
+  }, [template]);
+  const tap = useMemo(
+    () => ({ verdict: tap02Verdict(evalTap02(tapCircuit.els, tapCircuit.c.nIn, tapCircuit.c.nOut, bytes)), gates: tapCircuit.c.gateCount }),
+    [tapCircuit, bytes],
+  );
+  const [bitByte, setBitByte] = useState(28);
+  const [hexError, setHexError] = useState<string | null>(null);
   const fields = local.fields;
   const hex = bytesToHex(bytes);
 
@@ -213,14 +251,32 @@ export function RuleTester({ params }: { params: URLSearchParams }) {
             <div className="big">{local.verdict}</div>
             <div>
               <h2>{local.verdict ? 'Pay seller' : 'Refund buyer'}</h2>
-              <p className="small">
-                {server ? (agree ? 'Gateway agrees.' : <b>Gateway disagrees: {server.verdict}</b>) : serverErr ? 'Gateway check unavailable.' : 'Checking with the gateway…'}{' '}
-                {gates.verdict === local.verdict ? (
-                  <span className="muted">Gate-level netlist ({gates.nand.toLocaleString()} NAND) agrees.</span>
-                ) : (
-                  <b>Gate-level netlist disagrees: {gates.verdict}</b>
-                )}
-              </p>
+              <p className="small">Verdict of the rule on these 41 bytes. Every evaluator below must agree.</p>
+            </div>
+          </section>
+
+          <section className="card">
+            <div className="card-head">
+              <h2>Evaluators compared</h2>
+              <span className="tiny muted">same 41 bytes, five implementations</span>
+            </div>
+            <div className="table-wrap">
+              <table className="table">
+                <tbody>
+                  <EvalRow label="Reference model (rule as written)" where="your browser" v={local.verdict} base={local.verdict} />
+                  <EvalRow label={`PennyHound gate simulator (${gates.nand.toLocaleString()} NAND)`} where="your browser" v={gates.verdict} base={local.verdict} />
+                  <EvalRow label={`TAP-02 netlist, TapeOut semantics (${tap.gates.toLocaleString()} records)`} where="your browser" v={tap.verdict} base={local.verdict} />
+                  <EvalRow label="Gateway rule engine" where="server" v={server?.verdict ?? null} base={local.verdict} pending={!server && !serverErr} error={serverErr ? 'unavailable' : undefined} />
+                  <EvalRow
+                    label="On-chain processor via ClauseEscrow.previewVerdict"
+                    where={service ? `processor ${service.processor.slice(0, 8)}…` : 'chain'}
+                    v={onchain?.available ? (onchain.verdict ?? null) : null}
+                    base={local.verdict}
+                    pending={false}
+                    error={onchain && !onchain.available ? onchain.reason : onchain ? undefined : 'press “previewVerdict()” below'}
+                  />
+                </tbody>
+              </table>
             </div>
           </section>
 
@@ -248,7 +304,12 @@ export function RuleTester({ params }: { params: URLSearchParams }) {
           </section>
 
           <section className="card card-pad stack-sm">
-            <b className="small">PRD test vectors</b>
+            <div className="spread">
+              <b className="small">PRD test vectors</b>
+              <button className="btn sm ghost" onClick={() => { setChanged(new Set()); setHexError(null); setBytes(hexToBytes(presets.find((v) => v.expect === 1)!.input)); }}>
+                Reset to a paying example
+              </button>
+            </div>
             {presets.map((v) => (
               <button key={v.name} className="btn sm ghost block" style={{ justifyContent: 'space-between' }} onClick={() => { setChanged(new Set()); setBytes(hexToBytes(v.input)); }}>
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{v.name.replace(/^[EB]: /, '')}</span>
@@ -273,24 +334,66 @@ export function RuleTester({ params }: { params: URLSearchParams }) {
               <ByteGrid bytes={bytes} template={template} editable onEdit={editByte} changed={changed} />
               <ByteLegend />
               <p className="tiny muted">Click a byte to edit it. Greyed bytes are ignored by Template {template}.</p>
+              <div>
+                <div className="spread small">
+                  <label htmlFor="bit-byte">
+                    <b>Flip bits of byte</b>{' '}
+                    <select id="bit-byte" value={bitByte} onChange={(e) => setBitByte(Number(e.target.value))} style={{ width: 'auto', height: 30 }}>
+                      {Array.from({ length: INPUT_LENGTH }, (_, i) => (
+                        <option key={i} value={i}>
+                          {i} · {FIELD_LAYOUT.find((f) => i >= f.offset && i < f.offset + f.size)!.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <span className="mono tiny muted">
+                    0x{bytes[bitByte].toString(16).padStart(2, '0')} = {bytes[bitByte].toString(2).padStart(8, '0')}
+                  </span>
+                </div>
+                <div className="bits" role="group" aria-label={`Bits of byte ${bitByte}, most significant first`} style={{ marginTop: 6 }}>
+                  {[7, 6, 5, 4, 3, 2, 1, 0].map((bit) => {
+                    const on = (bytes[bitByte] >> bit) & 1;
+                    return (
+                      <button key={bit} aria-pressed={!!on} title={`bit ${bit} (value ${1 << bit}) · TAP-02 input ${bitByte * 8 + bit}`} onClick={() => editByte(bitByte, bytes[bitByte] ^ (1 << bit))}>
+                        {on}
+                        <span className="w">b{bit}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="tiny muted" style={{ marginTop: 4 }}>
+                  Most significant bit first. In TAP-02 (TapeOut) packing, bit b of byte {bitByte} is circuit input {bitByte}×8 + b.
+                </p>
+              </div>
               <label className="field">
                 <span>Raw hex</span>
                 <textarea
                   rows={2}
                   value={hexDraft}
                   spellCheck={false}
-                  onChange={(e) => setHexDraft(e.target.value)}
+                  aria-invalid={!!hexError}
+                  aria-describedby="hex-error"
+                  onChange={(e) => {
+                    setHexDraft(e.target.value);
+                    setHexError(null);
+                  }}
                   onBlur={() => {
+                    const raw = hexDraft.trim();
                     try {
-                      const b = hexToBytes(hexDraft.trim());
-                      if (b.length !== INPUT_LENGTH) throw new Error();
+                      const b = hexToBytes(raw);
+                      if (b.length !== INPUT_LENGTH) throw new Error(`The input must be exactly ${INPUT_LENGTH} bytes (${INPUT_LENGTH * 2} hex characters); this is ${b.length}.`);
                       setChanged(new Set());
                       setBytes(b);
-                    } catch {
-                      setHexDraft(hex);
+                    } catch (e: any) {
+                      setHexError(/invalid hex/.test(String(e?.message)) || !e?.message ? 'Not valid hex: use 0x followed by 0–9 / a–f only.' : e.message);
                     }
                   }}
                 />
+                {hexError && (
+                  <small id="hex-error" role="alert" style={{ color: 'var(--refund)' }}>
+                    {hexError} The last valid input is still in use.
+                  </small>
+                )}
               </label>
             </div>
           </section>
@@ -368,7 +471,7 @@ export function RuleTester({ params }: { params: URLSearchParams }) {
           </section>
           {cfg && (
             <p className="tiny muted">
-              Every edit is evaluated twice: by the reference model of the PRD rule (which explains each clause) and gate by gate on the Clause reference
+              Every edit is evaluated twice: by the reference model of the PRD rule (which explains each clause) and gate by gate on the PennyHound reference
               NAND netlist ({gates.nand.toLocaleString()} gates). The taped-out circuit belongs to the TapeOut integration; the on-chain check above is the one
               that binds.
             </p>

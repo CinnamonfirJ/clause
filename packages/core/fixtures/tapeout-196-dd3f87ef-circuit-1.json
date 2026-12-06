@@ -1,0 +1,1038 @@
+{
+ "source": "eth_call against the live TapeOut processor",
+ "chainId": 196,
+ "processor": "0xDd3F87Ef37e0CA4f04431eB70D8Ecb9227f4e82f",
+ "circuitId": 1,
+ "block": 77595781,
+ "nIn": 8,
+ "nOut": 3,
+ "gateCount": 19,
+ "netlist": "0x000000020000060000000a00000a0000000b0000030000000c00000c000000040000050000000e00000e0000000d00000f0000000b0000070000001100001100000004000004000000120000130000001400001400000008000009000000160000160000001500001600000015000017000000100000100000001800001800000019000019",
+ "netlistKeccak": "0x7bbb2becbd6d9c5cca90ee57bf2be4459fbac7e1d72407fbebd149c0e6e9a338",
+ "observed": [
+  {
+   "input": "0x00",
+   "output": "0x00"
+  },
+  {
+   "input": "0x01",
+   "output": "0x00"
+  },
+  {
+   "input": "0x02",
+   "output": "0x00"
+  },
+  {
+   "input": "0x03",
+   "output": "0x00"
+  },
+  {
+   "input": "0x04",
+   "output": "0x00"
+  },
+  {
+   "input": "0x05",
+   "output": "0x00"
+  },
+  {
+   "input": "0x06",
+   "output": "0x00"
+  },
+  {
+   "input": "0x07",
+   "output": "0x00"
+  },
+  {
+   "input": "0x08",
+   "output": "0x00"
+  },
+  {
+   "input": "0x09",
+   "output": "0x00"
+  },
+  {
+   "input": "0x0a",
+   "output": "0x00"
+  },
+  {
+   "input": "0x0b",
+   "output": "0x00"
+  },
+  {
+   "input": "0x0c",
+   "output": "0x00"
+  },
+  {
+   "input": "0x0d",
+   "output": "0x00"
+  },
+  {
+   "input": "0x0e",
+   "output": "0x00"
+  },
+  {
+   "input": "0x0f",
+   "output": "0x00"
+  },
+  {
+   "input": "0x10",
+   "output": "0x00"
+  },
+  {
+   "input": "0x11",
+   "output": "0x00"
+  },
+  {
+   "input": "0x12",
+   "output": "0x00"
+  },
+  {
+   "input": "0x13",
+   "output": "0x00"
+  },
+  {
+   "input": "0x14",
+   "output": "0x00"
+  },
+  {
+   "input": "0x15",
+   "output": "0x00"
+  },
+  {
+   "input": "0x16",
+   "output": "0x00"
+  },
+  {
+   "input": "0x17",
+   "output": "0x00"
+  },
+  {
+   "input": "0x18",
+   "output": "0x00"
+  },
+  {
+   "input": "0x19",
+   "output": "0x00"
+  },
+  {
+   "input": "0x1a",
+   "output": "0x00"
+  },
+  {
+   "input": "0x1b",
+   "output": "0x00"
+  },
+  {
+   "input": "0x1c",
+   "output": "0x00"
+  },
+  {
+   "input": "0x1d",
+   "output": "0x00"
+  },
+  {
+   "input": "0x1e",
+   "output": "0x00"
+  },
+  {
+   "input": "0x1f",
+   "output": "0x01"
+  },
+  {
+   "input": "0x20",
+   "output": "0x00"
+  },
+  {
+   "input": "0x21",
+   "output": "0x00"
+  },
+  {
+   "input": "0x22",
+   "output": "0x00"
+  },
+  {
+   "input": "0x23",
+   "output": "0x00"
+  },
+  {
+   "input": "0x24",
+   "output": "0x00"
+  },
+  {
+   "input": "0x25",
+   "output": "0x00"
+  },
+  {
+   "input": "0x26",
+   "output": "0x00"
+  },
+  {
+   "input": "0x27",
+   "output": "0x00"
+  },
+  {
+   "input": "0x28",
+   "output": "0x00"
+  },
+  {
+   "input": "0x29",
+   "output": "0x00"
+  },
+  {
+   "input": "0x2a",
+   "output": "0x00"
+  },
+  {
+   "input": "0x2b",
+   "output": "0x00"
+  },
+  {
+   "input": "0x2c",
+   "output": "0x00"
+  },
+  {
+   "input": "0x2d",
+   "output": "0x00"
+  },
+  {
+   "input": "0x2e",
+   "output": "0x00"
+  },
+  {
+   "input": "0x2f",
+   "output": "0x00"
+  },
+  {
+   "input": "0x30",
+   "output": "0x00"
+  },
+  {
+   "input": "0x31",
+   "output": "0x02"
+  },
+  {
+   "input": "0x32",
+   "output": "0x00"
+  },
+  {
+   "input": "0x33",
+   "output": "0x02"
+  },
+  {
+   "input": "0x34",
+   "output": "0x00"
+  },
+  {
+   "input": "0x35",
+   "output": "0x00"
+  },
+  {
+   "input": "0x36",
+   "output": "0x00"
+  },
+  {
+   "input": "0x37",
+   "output": "0x00"
+  },
+  {
+   "input": "0x38",
+   "output": "0x00"
+  },
+  {
+   "input": "0x39",
+   "output": "0x02"
+  },
+  {
+   "input": "0x3a",
+   "output": "0x00"
+  },
+  {
+   "input": "0x3b",
+   "output": "0x02"
+  },
+  {
+   "input": "0x3c",
+   "output": "0x00"
+  },
+  {
+   "input": "0x3d",
+   "output": "0x00"
+  },
+  {
+   "input": "0x3e",
+   "output": "0x00"
+  },
+  {
+   "input": "0x3f",
+   "output": "0x01"
+  },
+  {
+   "input": "0x40",
+   "output": "0x00"
+  },
+  {
+   "input": "0x41",
+   "output": "0x00"
+  },
+  {
+   "input": "0x42",
+   "output": "0x00"
+  },
+  {
+   "input": "0x43",
+   "output": "0x00"
+  },
+  {
+   "input": "0x44",
+   "output": "0x00"
+  },
+  {
+   "input": "0x45",
+   "output": "0x00"
+  },
+  {
+   "input": "0x46",
+   "output": "0x00"
+  },
+  {
+   "input": "0x47",
+   "output": "0x00"
+  },
+  {
+   "input": "0x48",
+   "output": "0x00"
+  },
+  {
+   "input": "0x49",
+   "output": "0x00"
+  },
+  {
+   "input": "0x4a",
+   "output": "0x00"
+  },
+  {
+   "input": "0x4b",
+   "output": "0x00"
+  },
+  {
+   "input": "0x4c",
+   "output": "0x00"
+  },
+  {
+   "input": "0x4d",
+   "output": "0x00"
+  },
+  {
+   "input": "0x4e",
+   "output": "0x00"
+  },
+  {
+   "input": "0x4f",
+   "output": "0x00"
+  },
+  {
+   "input": "0x50",
+   "output": "0x00"
+  },
+  {
+   "input": "0x51",
+   "output": "0x00"
+  },
+  {
+   "input": "0x52",
+   "output": "0x00"
+  },
+  {
+   "input": "0x53",
+   "output": "0x00"
+  },
+  {
+   "input": "0x54",
+   "output": "0x00"
+  },
+  {
+   "input": "0x55",
+   "output": "0x00"
+  },
+  {
+   "input": "0x56",
+   "output": "0x00"
+  },
+  {
+   "input": "0x57",
+   "output": "0x00"
+  },
+  {
+   "input": "0x58",
+   "output": "0x00"
+  },
+  {
+   "input": "0x59",
+   "output": "0x00"
+  },
+  {
+   "input": "0x5a",
+   "output": "0x00"
+  },
+  {
+   "input": "0x5b",
+   "output": "0x00"
+  },
+  {
+   "input": "0x5c",
+   "output": "0x00"
+  },
+  {
+   "input": "0x5d",
+   "output": "0x00"
+  },
+  {
+   "input": "0x5e",
+   "output": "0x00"
+  },
+  {
+   "input": "0x5f",
+   "output": "0x01"
+  },
+  {
+   "input": "0x60",
+   "output": "0x00"
+  },
+  {
+   "input": "0x61",
+   "output": "0x00"
+  },
+  {
+   "input": "0x62",
+   "output": "0x00"
+  },
+  {
+   "input": "0x63",
+   "output": "0x00"
+  },
+  {
+   "input": "0x64",
+   "output": "0x00"
+  },
+  {
+   "input": "0x65",
+   "output": "0x00"
+  },
+  {
+   "input": "0x66",
+   "output": "0x00"
+  },
+  {
+   "input": "0x67",
+   "output": "0x00"
+  },
+  {
+   "input": "0x68",
+   "output": "0x00"
+  },
+  {
+   "input": "0x69",
+   "output": "0x00"
+  },
+  {
+   "input": "0x6a",
+   "output": "0x00"
+  },
+  {
+   "input": "0x6b",
+   "output": "0x00"
+  },
+  {
+   "input": "0x6c",
+   "output": "0x00"
+  },
+  {
+   "input": "0x6d",
+   "output": "0x00"
+  },
+  {
+   "input": "0x6e",
+   "output": "0x00"
+  },
+  {
+   "input": "0x6f",
+   "output": "0x00"
+  },
+  {
+   "input": "0x70",
+   "output": "0x00"
+  },
+  {
+   "input": "0x71",
+   "output": "0x02"
+  },
+  {
+   "input": "0x72",
+   "output": "0x00"
+  },
+  {
+   "input": "0x73",
+   "output": "0x02"
+  },
+  {
+   "input": "0x74",
+   "output": "0x00"
+  },
+  {
+   "input": "0x75",
+   "output": "0x00"
+  },
+  {
+   "input": "0x76",
+   "output": "0x00"
+  },
+  {
+   "input": "0x77",
+   "output": "0x00"
+  },
+  {
+   "input": "0x78",
+   "output": "0x00"
+  },
+  {
+   "input": "0x79",
+   "output": "0x02"
+  },
+  {
+   "input": "0x7a",
+   "output": "0x00"
+  },
+  {
+   "input": "0x7b",
+   "output": "0x02"
+  },
+  {
+   "input": "0x7c",
+   "output": "0x00"
+  },
+  {
+   "input": "0x7d",
+   "output": "0x00"
+  },
+  {
+   "input": "0x7e",
+   "output": "0x00"
+  },
+  {
+   "input": "0x7f",
+   "output": "0x01"
+  },
+  {
+   "input": "0x80",
+   "output": "0x00"
+  },
+  {
+   "input": "0x81",
+   "output": "0x00"
+  },
+  {
+   "input": "0x82",
+   "output": "0x00"
+  },
+  {
+   "input": "0x83",
+   "output": "0x00"
+  },
+  {
+   "input": "0x84",
+   "output": "0x00"
+  },
+  {
+   "input": "0x85",
+   "output": "0x00"
+  },
+  {
+   "input": "0x86",
+   "output": "0x00"
+  },
+  {
+   "input": "0x87",
+   "output": "0x00"
+  },
+  {
+   "input": "0x88",
+   "output": "0x00"
+  },
+  {
+   "input": "0x89",
+   "output": "0x00"
+  },
+  {
+   "input": "0x8a",
+   "output": "0x00"
+  },
+  {
+   "input": "0x8b",
+   "output": "0x00"
+  },
+  {
+   "input": "0x8c",
+   "output": "0x00"
+  },
+  {
+   "input": "0x8d",
+   "output": "0x00"
+  },
+  {
+   "input": "0x8e",
+   "output": "0x00"
+  },
+  {
+   "input": "0x8f",
+   "output": "0x00"
+  },
+  {
+   "input": "0x90",
+   "output": "0x00"
+  },
+  {
+   "input": "0x91",
+   "output": "0x00"
+  },
+  {
+   "input": "0x92",
+   "output": "0x00"
+  },
+  {
+   "input": "0x93",
+   "output": "0x00"
+  },
+  {
+   "input": "0x94",
+   "output": "0x00"
+  },
+  {
+   "input": "0x95",
+   "output": "0x00"
+  },
+  {
+   "input": "0x96",
+   "output": "0x00"
+  },
+  {
+   "input": "0x97",
+   "output": "0x00"
+  },
+  {
+   "input": "0x98",
+   "output": "0x00"
+  },
+  {
+   "input": "0x99",
+   "output": "0x00"
+  },
+  {
+   "input": "0x9a",
+   "output": "0x00"
+  },
+  {
+   "input": "0x9b",
+   "output": "0x00"
+  },
+  {
+   "input": "0x9c",
+   "output": "0x00"
+  },
+  {
+   "input": "0x9d",
+   "output": "0x00"
+  },
+  {
+   "input": "0x9e",
+   "output": "0x00"
+  },
+  {
+   "input": "0x9f",
+   "output": "0x01"
+  },
+  {
+   "input": "0xa0",
+   "output": "0x00"
+  },
+  {
+   "input": "0xa1",
+   "output": "0x00"
+  },
+  {
+   "input": "0xa2",
+   "output": "0x00"
+  },
+  {
+   "input": "0xa3",
+   "output": "0x00"
+  },
+  {
+   "input": "0xa4",
+   "output": "0x00"
+  },
+  {
+   "input": "0xa5",
+   "output": "0x00"
+  },
+  {
+   "input": "0xa6",
+   "output": "0x00"
+  },
+  {
+   "input": "0xa7",
+   "output": "0x00"
+  },
+  {
+   "input": "0xa8",
+   "output": "0x00"
+  },
+  {
+   "input": "0xa9",
+   "output": "0x00"
+  },
+  {
+   "input": "0xaa",
+   "output": "0x00"
+  },
+  {
+   "input": "0xab",
+   "output": "0x00"
+  },
+  {
+   "input": "0xac",
+   "output": "0x00"
+  },
+  {
+   "input": "0xad",
+   "output": "0x00"
+  },
+  {
+   "input": "0xae",
+   "output": "0x00"
+  },
+  {
+   "input": "0xaf",
+   "output": "0x00"
+  },
+  {
+   "input": "0xb0",
+   "output": "0x00"
+  },
+  {
+   "input": "0xb1",
+   "output": "0x02"
+  },
+  {
+   "input": "0xb2",
+   "output": "0x00"
+  },
+  {
+   "input": "0xb3",
+   "output": "0x02"
+  },
+  {
+   "input": "0xb4",
+   "output": "0x00"
+  },
+  {
+   "input": "0xb5",
+   "output": "0x00"
+  },
+  {
+   "input": "0xb6",
+   "output": "0x00"
+  },
+  {
+   "input": "0xb7",
+   "output": "0x00"
+  },
+  {
+   "input": "0xb8",
+   "output": "0x00"
+  },
+  {
+   "input": "0xb9",
+   "output": "0x02"
+  },
+  {
+   "input": "0xba",
+   "output": "0x00"
+  },
+  {
+   "input": "0xbb",
+   "output": "0x02"
+  },
+  {
+   "input": "0xbc",
+   "output": "0x00"
+  },
+  {
+   "input": "0xbd",
+   "output": "0x00"
+  },
+  {
+   "input": "0xbe",
+   "output": "0x00"
+  },
+  {
+   "input": "0xbf",
+   "output": "0x01"
+  },
+  {
+   "input": "0xc0",
+   "output": "0x00"
+  },
+  {
+   "input": "0xc1",
+   "output": "0x00"
+  },
+  {
+   "input": "0xc2",
+   "output": "0x00"
+  },
+  {
+   "input": "0xc3",
+   "output": "0x00"
+  },
+  {
+   "input": "0xc4",
+   "output": "0x00"
+  },
+  {
+   "input": "0xc5",
+   "output": "0x00"
+  },
+  {
+   "input": "0xc6",
+   "output": "0x00"
+  },
+  {
+   "input": "0xc7",
+   "output": "0x00"
+  },
+  {
+   "input": "0xc8",
+   "output": "0x00"
+  },
+  {
+   "input": "0xc9",
+   "output": "0x00"
+  },
+  {
+   "input": "0xca",
+   "output": "0x00"
+  },
+  {
+   "input": "0xcb",
+   "output": "0x00"
+  },
+  {
+   "input": "0xcc",
+   "output": "0x00"
+  },
+  {
+   "input": "0xcd",
+   "output": "0x00"
+  },
+  {
+   "input": "0xce",
+   "output": "0x00"
+  },
+  {
+   "input": "0xcf",
+   "output": "0x00"
+  },
+  {
+   "input": "0xd0",
+   "output": "0x00"
+  },
+  {
+   "input": "0xd1",
+   "output": "0x00"
+  },
+  {
+   "input": "0xd2",
+   "output": "0x00"
+  },
+  {
+   "input": "0xd3",
+   "output": "0x00"
+  },
+  {
+   "input": "0xd4",
+   "output": "0x00"
+  },
+  {
+   "input": "0xd5",
+   "output": "0x00"
+  },
+  {
+   "input": "0xd6",
+   "output": "0x00"
+  },
+  {
+   "input": "0xd7",
+   "output": "0x00"
+  },
+  {
+   "input": "0xd8",
+   "output": "0x00"
+  },
+  {
+   "input": "0xd9",
+   "output": "0x00"
+  },
+  {
+   "input": "0xda",
+   "output": "0x00"
+  },
+  {
+   "input": "0xdb",
+   "output": "0x00"
+  },
+  {
+   "input": "0xdc",
+   "output": "0x00"
+  },
+  {
+   "input": "0xdd",
+   "output": "0x00"
+  },
+  {
+   "input": "0xde",
+   "output": "0x00"
+  },
+  {
+   "input": "0xdf",
+   "output": "0x01"
+  },
+  {
+   "input": "0xe0",
+   "output": "0x00"
+  },
+  {
+   "input": "0xe1",
+   "output": "0x00"
+  },
+  {
+   "input": "0xe2",
+   "output": "0x00"
+  },
+  {
+   "input": "0xe3",
+   "output": "0x00"
+  },
+  {
+   "input": "0xe4",
+   "output": "0x00"
+  },
+  {
+   "input": "0xe5",
+   "output": "0x00"
+  },
+  {
+   "input": "0xe6",
+   "output": "0x00"
+  },
+  {
+   "input": "0xe7",
+   "output": "0x00"
+  },
+  {
+   "input": "0xe8",
+   "output": "0x00"
+  },
+  {
+   "input": "0xe9",
+   "output": "0x00"
+  },
+  {
+   "input": "0xea",
+   "output": "0x00"
+  },
+  {
+   "input": "0xeb",
+   "output": "0x00"
+  },
+  {
+   "input": "0xec",
+   "output": "0x00"
+  },
+  {
+   "input": "0xed",
+   "output": "0x00"
+  },
+  {
+   "input": "0xee",
+   "output": "0x00"
+  },
+  {
+   "input": "0xef",
+   "output": "0x00"
+  },
+  {
+   "input": "0xf0",
+   "output": "0x00"
+  },
+  {
+   "input": "0xf1",
+   "output": "0x04"
+  },
+  {
+   "input": "0xf2",
+   "output": "0x00"
+  },
+  {
+   "input": "0xf3",
+   "output": "0x04"
+  },
+  {
+   "input": "0xf4",
+   "output": "0x00"
+  },
+  {
+   "input": "0xf5",
+   "output": "0x00"
+  },
+  {
+   "input": "0xf6",
+   "output": "0x00"
+  },
+  {
+   "input": "0xf7",
+   "output": "0x00"
+  },
+  {
+   "input": "0xf8",
+   "output": "0x00"
+  },
+  {
+   "input": "0xf9",
+   "output": "0x04"
+  },
+  {
+   "input": "0xfa",
+   "output": "0x00"
+  },
+  {
+   "input": "0xfb",
+   "output": "0x04"
+  },
+  {
+   "input": "0xfc",
+   "output": "0x00"
+  },
+  {
+   "input": "0xfd",
+   "output": "0x00"
+  },
+  {
+   "input": "0xfe",
+   "output": "0x00"
+  },
+  {
+   "input": "0xff",
+   "output": "0x01"
+  }
+ ]
+}

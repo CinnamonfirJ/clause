@@ -11,7 +11,9 @@
     "deploy:local": "hardhat run scripts/deploy.cjs --network localhost",
     "deploy:xlayer": "hardhat run scripts/deploy.cjs --network xlayer",
     "deploy:testnet": "hardhat run scripts/deploy.cjs --network xlayerTestnet",
-    "verify:processor": "hardhat run scripts/verify-processor.cjs"
+    "verify:processor": "hardhat run scripts/verify-processor.cjs",
+    "tapeout": "hardhat run scripts/tapeout.cjs",
+    "deploy:erc8183:testnet": "hardhat run scripts/deploy-erc8183.cjs --network xlayerTestnet"
   },
   "devDependencies": {
     "@nomicfoundation/hardhat-chai-matchers": "^2.1.2",

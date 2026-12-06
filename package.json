@@ -22,7 +22,13 @@
     "test:e2e:chain": "node scripts/e2e-chain.mjs",
     "agent": "npm run agent -w @clause/gateway --",
     "preflight": "node scripts/preflight.mjs",
-    "netlists": "npm run netlists -w @clause/core"
+    "netlists": "npm run netlists -w @clause/core",
+    "test:browser": "npm run test:browser -w @clause/web",
+    "test:all": "npm test && npm run test:browser",
+    "tap02:live": "npm run tap02:live -w @clause/core",
+    "tapeout": "npm run tapeout -w @clause/contracts --",
+    "doctor": "node scripts/doctor.mjs",
+    "demo:reset": "node scripts/demo-reset.mjs"
   },
   "engines": {
     "node": ">=22.13"

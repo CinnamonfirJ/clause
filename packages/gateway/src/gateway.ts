@@ -122,6 +122,12 @@ export class Gateway {
     return `eip155:${this.cfg.chainId}`;
   }
 
+  /** The later of wall time and the chain's latest block time — what block.timestamp will be at least. */
+  private async chainNow(wall: number): Promise<number> {
+    const chain = await this.settlement.chainTime().catch(() => wall);
+    return Math.max(wall, chain);
+  }
+
   isDemoUpstream(service: ServiceRow) {
     return service.source === 'demo' || service.upstreamUrl.startsWith(this.cfg.demo.sellerUrl);
   }
@@ -143,6 +149,10 @@ export class Gateway {
     }
 
     const now = nowSec();
+    // Two clocks: the escrow checks issuedAt/expiry against block.timestamp, so they come from chain time
+    // (a local node can run ahead of the wall clock under load); the deadline is compared with the gateway's
+    // wall-clock arrival stamp inside the circuit input, so it stays on wall time.
+    const chainNow = await this.chainNow(now);
     const callId = randomBytes32();
     const tolerance = service.template === 'B' ? toleranceFromBps(q.value, service.toleranceBps) : 0;
     const quote = {
@@ -154,9 +164,9 @@ export class Gateway {
       sealedHash: hash8(q.bytes),
       quotedValue: q.value,
       tolerance,
-      issuedAt: now,
+      issuedAt: chainNow,
       deadline: now + service.slaSeconds,
-      expiry: now + this.cfg.voucherTtlSeconds,
+      expiry: chainNow + this.cfg.voucherTtlSeconds,
       price: service.price,
       demoSession,
       createdAt: now,
@@ -167,6 +177,7 @@ export class Gateway {
       callId,
       serviceId: service.id,
       circuitId: service.circuitId,
+      processor: service.processor,
       template: service.template,
       plaintextQuote: new TextDecoder().decode(q.bytes),
       plaintextQuoteB64: b64encode(q.bytes),
@@ -201,7 +212,7 @@ export class Gateway {
           payTo: this.cfg.escrowAddress,
           maxTimeoutSeconds: this.cfg.voucherTtlSeconds,
           resource,
-          description: `${service.name} — refund-protected by Clause (Template ${service.template})`,
+          description: `${service.name} — refund-protected by PennyHound (Template ${service.template})`,
           mimeType: 'application/json',
           extra: { settlement: 'escrow-pot', disputeWindow: this.cfg.disputeWindow, deviation: X402_DEVIATION_NOTE },
         },
@@ -246,8 +257,7 @@ export class Gateway {
 
     const domain = this.settlement.domain();
     if (!sameAddress(recoverVoucherSigner(domain, v), v.buyer)) throw new HttpError(402, 'voucher signature does not recover to buyer');
-    const now = nowSec();
-    if (now > v.expiry - MIN_SETTLE_WINDOW) throw new HttpError(402, 'quote expired — request a new one');
+    if ((await this.chainNow(nowSec())) > v.expiry - MIN_SETTLE_WINDOW) throw new HttpError(402, 'quote expired — request a new one');
 
     const pw = await this.settlement.pendingWithdrawal(v.buyer, service.token);
     if (pw.amount > 0n && v.issuedAt > pw.requestedAt) throw new HttpError(402, 'buyer has a pending withdrawal; new vouchers are not accepted');

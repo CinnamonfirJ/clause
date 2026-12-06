@@ -80,7 +80,10 @@ export class DemoSeller {
     return this.killedAt === null;
   }
 
+  private stopWarm?: () => void;
+
   async start() {
+    this.stopWarm = this.feed.keepWarm();
     await this.listenApi();
     this.admin = createServer((req, res) => this.handleAdmin(req, res).catch((e) => json(res, 500, { error: String(e?.message ?? e) })));
     await new Promise<void>((r) => this.admin!.listen(this.o.adminPort, this.o.host ?? '127.0.0.1', r));
@@ -88,6 +91,7 @@ export class DemoSeller {
 
   async stop() {
     clearTimeout(this.reviveTimer);
+    this.stopWarm?.();
     await this.closeApi();
     await new Promise<void>((r) => (this.admin ? this.admin.close(() => r()) : r()));
   }

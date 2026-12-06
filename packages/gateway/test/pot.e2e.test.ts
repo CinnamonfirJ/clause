@@ -41,9 +41,21 @@ let base: string;
 let escrow: Contract;
 let provider: JsonRpcProvider;
 
+// This suite funds more throwaway agents per minute than the public faucet limit allows.
+process.env.DEMO_FUND_PER_MINUTE ??= '100';
+
+// `npx` is `npx.cmd` on Windows, which Node can only start through a shell.
+const SHELL = process.platform === 'win32';
+
+function killTree(c: ChildProcess | undefined) {
+  if (!c || c.exitCode !== null || !c.pid) return;
+  if (SHELL) spawn('taskkill', ['/pid', String(c.pid), '/T', '/F'], { stdio: 'ignore' });
+  else c.kill('SIGTERM');
+}
+
 function exec(cmd: string, args: string[], env: Record<string, string>) {
   return new Promise<void>((res, rej) => {
-    const c = spawn(cmd, args, { cwd: CONTRACTS, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const c = spawn(cmd, args, { cwd: CONTRACTS, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'], shell: SHELL });
     let out = '';
     c.stdout!.on('data', (d) => (out += d));
     c.stderr!.on('data', (d) => (out += d));
@@ -75,7 +87,7 @@ const fault = (session: string, f: string) => api('/demo/seller/fault', { sessio
 
 describe('pot flow e2e (hardhat + ClauseEscrow + NetlistProcessor + gateway + seller)', () => {
   before(async () => {
-    node = spawn('npx', ['hardhat', 'node', '--port', String(RPC_PORT)], { cwd: CONTRACTS, stdio: ['ignore', 'pipe', 'pipe'] });
+    node = spawn('npx', ['hardhat', 'node', '--port', String(RPC_PORT)], { cwd: CONTRACTS, stdio: ['ignore', 'pipe', 'pipe'], shell: SHELL });
     await new Promise<void>((res, rej) => {
       const t = setTimeout(() => rej(new Error('hardhat node did not start')), 60_000);
       node.stdout!.on('data', (d) => /Started HTTP/.test(String(d)) && (clearTimeout(t), res()));
@@ -111,7 +123,7 @@ describe('pot flow e2e (hardhat + ClauseEscrow + NetlistProcessor + gateway + se
   after(async () => {
     server?.close();
     await ctx?.close();
-    node?.kill('SIGTERM');
+    killTree(node);
   });
 
   test('402 offers an escrow pot on a real chain with real circuits', async () => {
@@ -124,8 +136,9 @@ describe('pot flow e2e (hardhat + ClauseEscrow + NetlistProcessor + gateway + se
     assert.equal(JSON.parse(body.extensions.clause.plaintextQuote).pair, 'USDNGN');
     assert.equal(JSON.parse(body.extensions.clause.plaintextQuote).value, 135894000);
     const config = (await api('/v1/config')).json;
-    assert.equal(config.circuits.E.status, 'netlist');
-    assert.match(config.verdictSource, /NetlistProcessor/);
+    assert.equal(config.circuits.E.status, 'tap02-local');
+    assert.match(config.verdictSource, /Tap02Processor/);
+    assert.equal(config.circuits.E.circuitId, '1', 'TAP-02 ids are sequential per processor, like TapeOut');
   });
 
   test('rule 2 — good data: the buyer checks it and confirms → paid in the same request', async () => {
@@ -152,7 +165,8 @@ describe('pot flow e2e (hardhat + ClauseEscrow + NetlistProcessor + gateway + se
     assert.equal(r.payment!.pot, 'refunded');
     assert.equal(r.payment!.resolution, 'seller-failed');
     assert.equal(await status(r), STATUS.refunded);
-    assert.equal(await escrow.balanceOf(wallet.address, ctx.cfg.token.address), 1_000_000n);
+    // refunded, plus the price again from the seller's bond (the deploy posts one on each demo service)
+    assert.equal(await escrow.balanceOf(wallet.address, ctx.cfg.token.address), 1_000_000n + 10_000n);
   });
 
   test('rule 1 — the seller dies mid-request → the gateway attests it → refunded at once', async () => {
@@ -176,10 +190,12 @@ describe('pot flow e2e (hardhat + ClauseEscrow + NetlistProcessor + gateway + se
     assert.match(r.decision!.check.problems.join(), /outside/);
     assert.equal(r.decision?.payment?.resolution, 'dispute-refunded', JSON.stringify(r.decision));
     assert.equal(await status(r), STATUS.refunded);
-    assert.equal(await escrow.balanceOf(wallet.address, ctx.cfg.token.address), 1_000_000n);
+    // refunded, plus the price again from the seller's bond (the deploy posts one on each demo service)
+    assert.equal(await escrow.balanceOf(wallet.address, ctx.cfg.token.address), 1_000_000n + 10_000n);
     const receipt = (await api(`/v1/receipts/${r.payment!.callId}`)).json;
     assert.equal(receipt.pot.disputed, true);
     assert.equal(receipt.pot.circuitVerdict, 0, 'verdict from the on-chain gates');
+    assert.equal(receipt.slash?.amount, '10000', 'the seller bond compensated the buyer');
     assert.match(receipt.pot.resolve.hash, /^0x[0-9a-f]{64}$/);
     assert.equal(receipt.input.hex.length, 84);
   });
@@ -257,6 +273,93 @@ describe('pot flow e2e (hardhat + ClauseEscrow + NetlistProcessor + gateway + se
     const r = await client.fetch(`${base}/v1/call/${live()}?pair=USDNGN`);
     assert.equal(r.status, 402);
     assert.match(r.text, /insufficient escrow balance/);
+  });
+
+  test('regression: a chain clock running ahead of the wall clock does not expire fresh vouchers', async () => {
+    // A burst of automined blocks can put block.timestamp minutes ahead of real time. The escrow checks
+    // issuedAt/expiry against block.timestamp, so the gateway must quote them in chain time.
+    await provider.send('evm_increaseTime', [300]);
+    await provider.send('evm_mine', []);
+    const { client } = await funded('clock-ahead');
+    const r = await client.fetch(`${base}/v1/call/${live()}?pair=USDNGN`);
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.decision?.payment?.resolution, 'buyer-confirmed', JSON.stringify(r.decision ?? r.payment));
+  });
+
+  test('accounts: sign up, call a protected API with an API key, get refunds automatically', async () => {
+    const signup = await api('/v1/accounts', { name: 'Acme agent' });
+    assert.equal(signup.status, 201, JSON.stringify(signup.json));
+    const key: string = signup.json.apiKey;
+    assert.match(key, /^ck_test_[0-9a-f]{48}$/);
+    assert.equal(signup.json.welcomeCredit.amount, '1000000', 'test deployments add credit on sign-up');
+    const auth = { authorization: `Bearer ${key}` };
+    const me = async () => (await fetch(`${base}/v1/me`, { headers: auth }).then((r) => r.json())) as any;
+    assert.equal((await me()).balance, '1000000');
+
+    // Healthy call: data returned, charged once.
+    const ok = await fetch(`${base}/v1/protected/${live()}?pair=USDNGN`, { headers: auth });
+    assert.equal(ok.status, 200, await ok.clone().text());
+    assert.equal(JSON.parse(await ok.text()).pair, 'USDNGN');
+    assert.equal(ok.headers.get('x-pennyhound-outcome'), 'paid');
+    assert.equal(ok.headers.get('x-pennyhound-charged'), '10000');
+    assert.equal(await escrow.callStatus(ok.headers.get('x-pennyhound-call-id')), STATUS.paid);
+
+    // The API dies: refunded, not charged.
+    const dead = await fetch(`${base}/v1/protected/${live()}?pair=USDNGN`, { headers: { ...auth, 'x-pennyhound-simulate': 'outage' } });
+    assert.equal(dead.status, 502);
+    assert.equal(dead.headers.get('x-pennyhound-outcome'), 'refunded');
+    assert.match(((await dead.json()) as any).error, /refunded automatically/);
+
+    // Bad data: the managed agent disputes, the circuit refunds.
+    const bad = await fetch(`${base}/v1/protected/${live()}?pair=USDNGN`, { headers: { ...auth, 'x-pennyhound-simulate': 'bad-data' } });
+    assert.equal(bad.status, 502);
+    assert.equal(bad.headers.get('x-pennyhound-outcome'), 'refunded');
+    assert.equal(await escrow.callStatus(bad.headers.get('x-pennyhound-call-id')), STATUS.refunded);
+
+    const after = await me();
+    // only the good call was charged; each of the two failures also paid the price back from the seller's bond
+    assert.equal(after.balance, String(1_000_000 - 10_000 + 2 * 10_000), 'only the good call was charged, failures compensated');
+    assert.equal(after.totals.paid, 1);
+    assert.equal(after.totals.refunded, 2);
+    const calls = (await fetch(`${base}/v1/me/calls`, { headers: auth }).then((r) => r.json())) as any;
+    assert.deepEqual(calls.calls.map((c: any) => c.outcome), ['refunded', 'refunded', 'paid']);
+
+    // Limits and auth.
+    assert.equal((await fetch(`${base}/v1/protected/${live()}?pair=USDNGN`)).status, 401);
+    assert.equal((await fetch(`${base}/v1/protected/${live()}?pair=USDNGN`, { headers: { authorization: 'Bearer ck_test_' + '0'.repeat(48) } })).status, 401);
+    const low = await api('/v1/me/settings', undefined);
+    void low;
+    await fetch(`${base}/v1/me/settings`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ maxPrice: '1' }) });
+    const capped = await fetch(`${base}/v1/protected/${live()}?pair=USDNGN`, { headers: auth });
+    assert.equal(capped.status, 402);
+    assert.match(((await capped.json()) as any).error, /per-call limit/);
+
+    // Rotating the key: the old one stops working.
+    const rotated = await fetch(`${base}/v1/me/key/rotate`, { method: 'POST', headers: auth }).then((r) => r.json() as any);
+    assert.notEqual(rotated.apiKey, key);
+    assert.equal((await fetch(`${base}/v1/me`, { headers: auth })).status, 401);
+  });
+
+  test('wallet sign-in: sign a message (no transaction), same account every time', async () => {
+    const owner = Wallet.createRandom();
+    const signIn = async () => {
+      const { message } = (await api('/v1/auth/wallet/challenge', { address: owner.address })).json;
+      assert.match(message, /not a transaction/);
+      return api('/v1/auth/wallet/verify', { address: owner.address, signature: await owner.signMessage(message) });
+    };
+    const first = await signIn();
+    assert.equal(first.status, 200, JSON.stringify(first.json));
+    assert.match(first.json.apiKey, /^ck_test_/, 'first sign-in creates the account and its API key');
+    assert.equal(first.json.account.ownerAddress, owner.address.toLowerCase());
+    const second = await signIn();
+    assert.equal(second.json.account.id, first.json.account.id);
+    assert.equal(second.json.apiKey, null, 'the key is only shown once');
+    const me = await fetch(`${base}/v1/me`, { headers: { authorization: `Bearer ${second.json.session}` } });
+    assert.equal(me.status, 200);
+    // A signature for another wallet is refused.
+    const { message } = (await api('/v1/auth/wallet/challenge', { address: owner.address })).json;
+    const forged = await api('/v1/auth/wallet/verify', { address: owner.address, signature: await Wallet.createRandom().signMessage(message) });
+    assert.equal(forged.status, 401);
   });
 
   test('rule tester: the gateway netlist sim agrees with the on-chain gates', async () => {

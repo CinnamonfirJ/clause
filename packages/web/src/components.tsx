@@ -22,10 +22,11 @@ export function StatePill({ state, verdict }: { state: string; verdict?: number 
 
 export function CircuitChip({ status }: { status: CircuitStatus }) {
   const map: Record<CircuitStatus, [string, string, string]> = {
-    configured: ['pay', 'Taped-out circuit', 'Verdicts come from the TapeOut processor on X Layer.'],
-    netlist: ['pay', 'On-chain NAND circuit', 'Disputes are decided by the Clause NAND netlist, evaluated gate by gate on-chain by NetlistProcessor.'],
+    configured: ['pay', 'TapeOut processor', 'Verdicts come from the TapeOut processor configured for this deployment (TAP-02 eval).'],
+    'tap02-local': ['pay', 'TAP-02 circuit · local processor', 'The PennyHound TAP-02 netlist (the exact bytes TapeOut takes) evaluated gate by gate on-chain by PennyHound’s own Tap02Processor. Not the TapeOut processor itself.'],
+    netlist: ['pay', 'On-chain NAND circuit', 'Disputes are decided by the PennyHound NAND netlist, evaluated gate by gate on-chain by NetlistProcessor.'],
     'dev-mock': ['pending', 'Dev mock processor', 'Local chain with a behavioural mock — not the taped-out circuit.'],
-    'reference-model': ['neutral', 'Reference model · simulated', 'Simulated mode: verdicts come from the Clause reference model of the PRD rule, not a taped-out circuit.'],
+    'reference-model': ['neutral', 'Reference model · simulated', 'Simulated mode: verdicts come from the PennyHound reference model of the PRD rule, not a taped-out circuit.'],
     'pending-partner': ['pending', 'Awaiting tape-out', 'Circuit ID / processor not yet supplied by the TapeOut integration.'],
   };
   const [cls, label, title] = map[status];

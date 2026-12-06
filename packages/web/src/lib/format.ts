@@ -41,3 +41,11 @@ export function ago(unix: number | null | undefined): string {
   if (s < 3600) return `${Math.floor(s / 60)}m ago`;
   return `${Math.floor(s / 3600)}h ago`;
 }
+
+/** A refund promise in words a non-technical buyer understands. */
+export function plainPromise(s: { template: string; slaSeconds: number; toleranceBps: number }): string {
+  const time = `answers within ${s.slaSeconds}s`;
+  return s.template === 'B'
+    ? `Succeeds, ${time}, and the value stays within ${(s.toleranceBps / 100).toFixed(2).replace(/\.?0+$/, '')}% of the quote — or you're refunded`
+    : `Succeeds, ${time}, and delivers exactly what was quoted — or you're refunded`;
+}

@@ -156,7 +156,58 @@ CREATE INDEX IF NOT EXISTS calls_state ON calls(state);
 CREATE INDEX IF NOT EXISTS calls_buyer ON calls(buyer);
 CREATE INDEX IF NOT EXISTS calls_service ON calls(service_id, state);
 CREATE INDEX IF NOT EXISTS calls_session ON calls(demo_session);
+-- Customer accounts: an API key and a managed agent wallet, so a customer never handles keys or chains.
+CREATE TABLE IF NOT EXISTS accounts (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  key_hash TEXT NOT NULL UNIQUE,
+  key_prefix TEXT NOT NULL,
+  wallet_address TEXT NOT NULL UNIQUE,
+  wallet_key_enc TEXT NOT NULL,
+  max_price TEXT NOT NULL,
+  owner_address TEXT UNIQUE,
+  created_at INTEGER NOT NULL
+);
+-- Browser sessions (dashboard sign-in) — separate from the API key the customer's tool uses.
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL REFERENCES accounts(id),
+  expires_at INTEGER NOT NULL
+);
+-- One-time wallet sign-in challenges.
+CREATE TABLE IF NOT EXISTS wallet_challenges (
+  address TEXT PRIMARY KEY,
+  nonce TEXT NOT NULL,
+  issued_at INTEGER NOT NULL
+);
 `;
+
+export interface AccountRow {
+  id: string;
+  name: string;
+  keyHash: string;
+  keyPrefix: string;
+  walletAddress: string;
+  walletKeyEnc: string;
+  maxPrice: string;
+  /** The customer's own wallet, if they signed in with one (lower-case). */
+  ownerAddress: string | null;
+  createdAt: number;
+}
+
+function toAccount(r: any): AccountRow {
+  return {
+    id: r.id,
+    name: r.name,
+    keyHash: r.key_hash,
+    keyPrefix: r.key_prefix,
+    walletAddress: r.wallet_address,
+    walletKeyEnc: r.wallet_key_enc,
+    maxPrice: r.max_price,
+    ownerAddress: r.owner_address ?? null,
+    createdAt: r.created_at,
+  };
+}
 
 function toCall(r: any): CallRow {
   return {
@@ -397,10 +448,70 @@ export class Store {
       .map(toCall);
   }
 
+  // ── accounts ──
+  insertAccount(a: AccountRow) {
+    this.db
+      .prepare(`INSERT INTO accounts (id,name,key_hash,key_prefix,wallet_address,wallet_key_enc,max_price,owner_address,created_at) VALUES (?,?,?,?,?,?,?,?,?)`)
+      .run(a.id, a.name, a.keyHash, a.keyPrefix, a.walletAddress.toLowerCase(), a.walletKeyEnc, a.maxPrice, a.ownerAddress?.toLowerCase() ?? null, a.createdAt);
+  }
+  accountByOwner(address: string): AccountRow | undefined {
+    const r = this.db.prepare('SELECT * FROM accounts WHERE owner_address = ?').get(address.toLowerCase());
+    return r ? toAccount(r) : undefined;
+  }
+  setOwner(id: string, address: string) {
+    this.db.prepare('UPDATE accounts SET owner_address = ? WHERE id = ?').run(address.toLowerCase(), id);
+  }
+  insertSession(tokenHash: string, accountId: string, expiresAt: number) {
+    this.db.prepare('INSERT INTO sessions (token_hash, account_id, expires_at) VALUES (?,?,?)').run(tokenHash, accountId, expiresAt);
+  }
+  sessionAccount(tokenHash: string, now: number): AccountRow | undefined {
+    const r = this.db
+      .prepare('SELECT a.* FROM sessions s JOIN accounts a ON a.id = s.account_id WHERE s.token_hash = ? AND s.expires_at > ?')
+      .get(tokenHash, now);
+    return r ? toAccount(r) : undefined;
+  }
+  deleteSession(tokenHash: string) {
+    this.db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+  }
+  setChallenge(address: string, nonce: string, issuedAt: number) {
+    this.db
+      .prepare('INSERT INTO wallet_challenges (address, nonce, issued_at) VALUES (?,?,?) ON CONFLICT(address) DO UPDATE SET nonce = excluded.nonce, issued_at = excluded.issued_at')
+      .run(address.toLowerCase(), nonce, issuedAt);
+  }
+  takeChallenge(address: string): { nonce: string; issuedAt: number } | undefined {
+    const r = this.db.prepare('SELECT nonce, issued_at FROM wallet_challenges WHERE address = ?').get(address.toLowerCase()) as any;
+    if (r) this.db.prepare('DELETE FROM wallet_challenges WHERE address = ?').run(address.toLowerCase());
+    return r ? { nonce: r.nonce, issuedAt: r.issued_at } : undefined;
+  }
+  accountByKeyHash(hash: string): AccountRow | undefined {
+    const r = this.db.prepare('SELECT * FROM accounts WHERE key_hash = ?').get(hash);
+    return r ? toAccount(r) : undefined;
+  }
+  updateAccountKey(id: string, hash: string, prefix: string) {
+    this.db.prepare('UPDATE accounts SET key_hash = ?, key_prefix = ? WHERE id = ?').run(hash, prefix, id);
+  }
+  updateAccountSettings(id: string, s: { name?: string; maxPrice?: string }) {
+    if (s.name !== undefined) this.db.prepare('UPDATE accounts SET name = ? WHERE id = ?').run(s.name, id);
+    if (s.maxPrice !== undefined) this.db.prepare('UPDATE accounts SET max_price = ? WHERE id = ?').run(s.maxPrice, id);
+  }
+  getAccount(id: string): AccountRow | undefined {
+    const r = this.db.prepare('SELECT * FROM accounts WHERE id = ?').get(id);
+    return r ? toAccount(r) : undefined;
+  }
+
   // ── stats ──
-  stats(serviceId?: string) {
-    const where = serviceId ? 'WHERE c.service_id = ?' : '';
-    const args = serviceId ? [serviceId] : [];
+  stats(serviceId?: string, buyer?: string) {
+    const conds: string[] = [];
+    const args: string[] = [];
+    if (serviceId) {
+      conds.push('c.service_id = ?');
+      args.push(serviceId);
+    }
+    if (buyer) {
+      conds.push('c.buyer = ?');
+      args.push(buyer.toLowerCase());
+    }
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
     const rows = this.db
       .prepare(
         `SELECT c.state AS state, COUNT(*) AS n, s.price AS price, s.fee_bps AS fee FROM calls c JOIN services s ON s.id = c.service_id ${where} GROUP BY c.state, s.id`,

@@ -9,6 +9,7 @@ export default defineConfig({
   base: './',
   server: {
     port: 5173,
+    strictPort: true, // fail loudly instead of silently moving to another port
     proxy: {
       '/v1': gateway,
       '/demo': gateway,

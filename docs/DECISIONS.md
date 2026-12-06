@@ -60,3 +60,32 @@ Requirement for sellers: an NTP-synced clock. ±3 s covers transit plus ordinary
 
 ### D23. Reference NAND netlists and a gate-level simulator
 `packages/core/src/netlist.ts` builds Templates E and B from NAND2 gates (984 and 1,566 gates, depth 75 and 79; the PRD estimated ~800 and ~1,350 for hand-optimised netlists). They are proven equal to the reference model on all 10,008 vectors plus 40,000 fully random inputs (`packages/core/test/netlist.test.ts`). The rule tester and the gateway's `/v1/rule/:id/test` now produce verdicts gate by gate (`engine.kind = "netlist-sim"`) and report agreement with the reference model. `npm run netlists` exports them as JSON and structural Verilog for the partner. They are a reference, not the taped-out circuit: the processor on X Layer stays authoritative.
+
+## December 4 audit: TapeOut integration and hardening
+
+### D24. The processor ABI is TAP-02's `eval(uint256, bytes) returns (bytes)`, not `returns (uint8)`
+Verified against TAP-02 and by `eth_call` against the live X Layer processor (see TAPE-X-INTEGRATION §1). The old decoder read the ABI offset word (`0x20`) as the verdict, which would have refunded every dispute on a real TapeOut processor. `_eval` now reads output 0 (bit 0 of the first returned byte) with bounded `returndatacopy` and explicit offset/length checks. Malformed answers fail closed. Tests: `Tap02.test.cjs`.
+
+### D25. `Tap02Processor`: the local default runs the exact TAP-02 netlist bytes
+`NetlistProcessor` used its own 4-byte gate format and MSB-first input wiring, so "local parity" meant parity with a look-alike. `Tap02Processor` implements the TAP-02 interface (NAND records, LSB-first packing, sequential ids, `tapeout` / `eval` / `circuitInfo` / `netlist`), so the local chain runs byte-for-byte what is taped out on X Layer. It is NAND-only, takes no fee and is labelled "not the TapeOut processor" (`NOTICE()`), in the UI and on the Verify page. `NetlistProcessor` remains available with `PROCESSOR_KIND=netlist`.
+
+### D26. Registered services are pinned to the configured processor
+TAP-02 circuit ids are per processor, so "circuit 1" means nothing without its processor. The gateway now refuses to index a service whose on-chain processor differs from the configured one. Otherwise a seller could register "circuit 1" on a processor that always answers "pay". The 402 quote now carries `processor` so buyers can pin it too.
+
+### D27. Two clocks: voucher times in chain time, deadline in wall time
+The escrow compares `issuedAt` / `expiry` with `block.timestamp`, while the circuit compares `deadline + grace` with the gateway's wall-clock `arrival`. Quoting everything in wall time broke as soon as the chain ran ahead (a burst of automined Hardhat blocks put it 120 s ahead and every voucher looked expired). The gateway now quotes `issuedAt` / `expiry` as max(wall, latest block time) and keeps `deadline` on wall time. The local node also sets `allowBlocksWithSameTimestamp`. Regression test: "a chain clock running ahead of the wall clock …".
+
+### D28. Keeper nonce recovery
+If an operator key also sends transactions from another tool, the gateway's cached nonce goes stale. It now re-reads the nonce and retries once on nonce errors instead of failing the user's request.
+
+### D29. A failing processor during a dispute reverts (not refunds)
+If `eval` fails, `dispute` reverts and can be retried within the window. Refunding on failure was considered and rejected: a buyer could send a dispute with just enough gas for the outer call while the inner `staticcall` runs out (EIP-150 63/64 rule) and force a refund on good data. Consequence, disclosed: if the configured processor is down for the whole dispute window, the seller is paid. Mitigations: the processor is pinned (D26), disputes are retryable, and the public dispute window defaults to 15 min.
+
+### D30. Wallet-free seller registration on test-token deployments only
+On the local chain or a test-token testnet deployment, the seller console can ask the demo funder to submit the same permissionless `registerService` transaction, so judges without a wallet can complete the seller flow. Refused on mainnet (chain 196) and on deployments with a real token.
+
+### D31. Database per deployment
+Local chains redeploy the escrow at the same deterministic address, so a database keyed by escrow address kept the previous deployment's services and calls. The default database name now includes the deployment timestamp.
+
+### D32. Browser verification reads the chain directly
+The Verify page and the badge check use the deployment's public RPC (`PUBLIC_RPC_URL`, or a known public RPC for chains 1952/196, or the local node). They do not use the gateway database for anything they report as verified. The gateway's view is only shown for comparison ("Gateway report matches the chain").

@@ -5,7 +5,7 @@
  * All transactions from one key go through one queue that assigns nonces itself: they never collide,
  * and a call that reverts at gas estimation consumes none (the next send re-reads the chain's count).
  */
-import { Contract, JsonRpcProvider, Wallet, type TransactionReceipt, type TypedDataDomain } from 'ethers';
+import { Contract, JsonRpcProvider, Wallet, type Log, type TransactionReceipt, type TypedDataDomain } from 'ethers';
 import { CLAUSE_ESCROW_ABI, clauseDomain, RESOLUTIONS, type AttestationData, type SignedVoucher } from '@clause/core';
 import type { ServiceRow } from '../db.js';
 import { ChainError, type PotView, type ResolvedEvent, type Settlement } from './types.js';
@@ -68,10 +68,17 @@ class Queue {
 }
 
 /** A readable reason for a failed call: the escrow's custom error when there is one. */
+function isNonceError(e: any): boolean {
+  return e?.code === 'NONCE_EXPIRED' || /nonce (has already been used|too low)|already known|replacement transaction underpriced/i.test(String(e?.shortMessage ?? e?.message ?? e));
+}
+
 export function revertReason(e: any): string {
   const name = e?.revert?.name;
   if (name) return e.revert.args?.length ? `${name}(${e.revert.args.join(', ')})` : name;
-  return e?.shortMessage ?? e?.message ?? String(e);
+  // Never leave a revert as "unknown": include the raw selector so it can be looked up.
+  const data: unknown = e?.data ?? e?.info?.error?.data ?? e?.error?.data;
+  const msg = e?.shortMessage ?? e?.message ?? String(e);
+  return typeof data === 'string' && data.length >= 10 ? `${msg} [revert data ${data.slice(0, 10)}${data.length > 10 ? '…' : ''}]` : msg;
 }
 
 export class ChainSettlement implements Settlement {
@@ -117,7 +124,13 @@ export class ChainSettlement implements Settlement {
         return tx;
       } catch (e) {
         this.nonces.delete(key); // re-read from the chain next time
-        throw e;
+        // The same key was used outside this process (another tool, a manual tx): our cached nonce is stale.
+        // Re-read it from the chain and retry once, instead of failing the user's request.
+        if (!isNonceError(e)) throw e;
+        const fresh = await this.provider.getTransactionCount(key, 'pending');
+        const tx = await submit(fresh);
+        this.nonces.set(key, fresh + 1);
+        return tx;
       }
     });
   }
@@ -207,10 +220,23 @@ export class ChainSettlement implements Settlement {
   }
 
   async resolvedSince(fromBlock: number) {
-    const toBlock = await this.provider.getBlockNumber();
-    if (toBlock <= fromBlock) return { events: [], toBlock: fromBlock };
-    const from = Math.max(fromBlock + 1, toBlock - 5000); // RPCs cap log ranges
-    const logs = await this.provider.getLogs({ address: this.o.escrow, fromBlock: from, toBlock });
+    const head = await this.provider.getBlockNumber();
+    if (head <= fromBlock) return { events: [], toBlock: fromBlock };
+    const from = Math.max(fromBlock + 1, head - 5000); // RPCs cap log ranges
+    let toBlock = head;
+    let logs: Log[];
+    try {
+      logs = await this.provider.getLogs({ address: this.o.escrow, fromBlock: from, toBlock });
+    } catch {
+      // Some RPCs (X Layer testnet) allow only 100 blocks per query: catch up in chunks, at most 20 per pass.
+      logs = [];
+      toBlock = from - 1;
+      for (let i = 0; i < 20 && toBlock < head; i++) {
+        const to = Math.min(head, toBlock + 100);
+        logs.push(...(await this.provider.getLogs({ address: this.o.escrow, fromBlock: toBlock + 1, toBlock: to })));
+        toBlock = to;
+      }
+    }
     const events: ResolvedEvent[] = [];
     for (const log of logs) {
       let p;
@@ -265,6 +291,28 @@ export class ChainSettlement implements Settlement {
     }
     const rc = await this.send('depositFor', [account, this.o.token, amount], funder);
     return { txHash: rc.hash };
+  }
+
+  /**
+   * Test-token deployments only: submit the (permissionless) registerService transaction from the demo funder
+   * account, so the seller console works without a browser wallet. The caller enforces where this is allowed.
+   */
+  async registerServiceAsFunder(args: { processor: string; circuitId: bigint; payee: string; signer: string; gateway: string; price: bigint; grace: number }) {
+    if (!this.funder) throw new Error('DEMO_FUNDER_PRIVATE_KEY not configured');
+    const rc = await this.send(
+      'registerService',
+      [args.processor, args.circuitId, args.payee, args.signer, args.gateway, this.o.token, args.price, args.grace],
+      this.funder,
+    );
+    for (const log of rc.logs) {
+      try {
+        const p = this.escrow.interface.parseLog(log);
+        if (p?.name === 'ServiceRegistered') return { serviceId: p.args.serviceId.toString() as string, txHash: rc.hash as string };
+      } catch {
+        /* other contract */
+      }
+    }
+    throw new Error('ServiceRegistered event not found');
   }
 
   txUrl(hash: string | null) {

@@ -1,0 +1,17 @@
+{
+  "_doc": "Blocks in script order. `dur` = seconds the block lasts in the final video (set from the voice-over; these are the script estimates). Demo blocks list raw-recording ranges [start, end] in seconds of video/out/demo-raw.mp4; the editor speeds or holds them to fill `dur` exactly. The long testnet waits are simply not listed.",
+  "blocks": [
+    { "id": "A1", "slide": 1, "dur": 6 },
+    { "id": "A2", "slide": 2, "dur": 12 },
+    { "id": "A3", "slide": 3, "dur": 15 },
+    { "id": "A4", "slide": 4, "dur": 5 },
+    { "id": "B1", "dur": 9, "ranges": [[3.5, 6.5], [7.6, 21.2]] },
+    { "id": "B2", "dur": 10, "ranges": [[23.0, 25.6], [33.5, 43.3]] },
+    { "id": "B3", "dur": 13, "ranges": [[43.3, 45.8], [50.0, 60.4]] },
+    { "id": "B4", "dur": 7, "ranges": [[60.4, 70.0]] },
+    { "id": "B5", "dur": 11, "ranges": [[70.0, 72.4], [85.4, 93.1]] },
+    { "id": "B6", "dur": 7, "ranges": [[93.1, 101.3]] },
+    { "id": "B7", "dur": 9, "ranges": [[101.3, 108.7]] },
+    { "id": "B8", "slide": 5, "dur": 6 }
+  ]
+}

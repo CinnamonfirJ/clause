@@ -10,7 +10,7 @@ ctx.crank.start(cfg.crankIntervalMs);
 
 const server = app.listen(cfg.port, () => {
   console.log(`
-  ┌─ Clause gateway ──────────────────────────────────────────────
+  ┌─ PennyHound gateway ──────────────────────────────────────────
   │ chain         ${cfg.chainId}${cfg.chainId === 31337 ? ' (local hardhat node)' : cfg.chainId === 1952 ? ' (X Layer testnet)' : cfg.chainId === 196 ? ' (X Layer)' : ''} · ${cfg.rpcUrl}
   │ api           ${cfg.publicUrl}
   │ escrow        ${cfg.escrowAddress}  (chainId ${cfg.chainId})

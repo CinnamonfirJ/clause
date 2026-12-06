@@ -23,6 +23,10 @@ import {IClauseProcessor} from "./interfaces/IClauseProcessor.sol";
 ///                        buyer silent                → seller paid when the dispute window ends
 ///                        nobody reports before expiry → refund
 ///         Funds move only via these decisions, settleBatch verdicts, reclaim, or a delayed withdraw.
+///
+///         Seller bond: a seller may stake a bond behind a service. Every refund takes up to the call's price
+///         from it and credits the buyer, so a failure costs the seller, not just the sale. Every settlement
+///         also updates the service's on-chain reputation (paid, refunded, disputes won/lost, total slashed).
 contract ClauseEscrow is EIP712, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
@@ -179,6 +183,24 @@ contract ClauseEscrow is EIP712, ReentrancyGuard {
     /// @notice token => Σ amounts locked in open pots. Invariant: Σ balanceOf + locked == totalBalance.
     mapping(address => uint256) public locked;
 
+    /// @notice serviceId => the seller's bond, in the service's token. Kept apart from balanceOf:
+    ///         Invariant: totalBalance[token] + bonded[token] ≤ token.balanceOf(this).
+    mapping(uint256 => uint256) public bondOf;
+    /// @notice token => Σ bondOf over the services in that token.
+    mapping(address => uint256) public bonded;
+    /// @notice serviceId => pending bond withdrawal (same delay as buyer withdrawals; still slashable meanwhile).
+    mapping(uint256 => Withdrawal) public pendingBondWithdrawal;
+
+    /// @notice On-chain track record of a service, written only by the escrow's own settlement paths.
+    struct Reputation {
+        uint64 paid; // calls the seller was paid for
+        uint64 refunded; // calls refunded to the buyer (failed, unreported or lost dispute)
+        uint64 disputesWon; // disputes the circuit decided for the seller
+        uint64 disputesLost; // disputes the circuit decided for the buyer
+        uint128 slashed; // total bond taken and given to buyers
+    }
+    mapping(uint256 => Reputation) private _reputation;
+
     // ─── Events ───────────────────────────────────────────────────────────────
     event ServiceRegistered(
         uint256 indexed serviceId,
@@ -205,6 +227,11 @@ contract ClauseEscrow is EIP712, ReentrancyGuard {
     event Claimed(bytes32 indexed callId, bytes8 responseHash, uint32 deliveredValue, uint32 arrival, uint32 disputeUntil);
     event Disputed(bytes32 indexed callId, address by);
     event Resolved(bytes32 indexed callId, uint8 resolution);
+    event BondPosted(uint256 indexed serviceId, address indexed from, uint256 amount, uint256 bond);
+    event BondWithdrawRequested(uint256 indexed serviceId, uint256 amount, uint64 requestedAt);
+    event BondWithdrawn(uint256 indexed serviceId, address indexed to, uint256 amount, uint256 bond);
+    /// @notice The seller's bond compensated the buyer for a failed call, on top of the refund.
+    event Slashed(bytes32 indexed callId, uint256 indexed serviceId, address buyer, uint256 amount, uint256 bondLeft);
 
     // ─── Errors ───────────────────────────────────────────────────────────────
     error ZeroAddress();
@@ -231,6 +258,7 @@ contract ClauseEscrow is EIP712, ReentrancyGuard {
     error DisputeWindowClosed();
     error NotFinalizable();
     error BadReceipt(uint8 reason);
+    error NotPayee();
 
     constructor(address treasury_, uint16 feeBps_, uint32 disputeWindow_) EIP712("ClauseEscrow", "1") {
         if (treasury_ == address(0)) revert ZeroAddress();
@@ -322,6 +350,52 @@ contract ClauseEscrow is EIP712, ReentrancyGuard {
         emit Withdrawn(msg.sender, token, amount);
     }
 
+    // ─── Seller bond ──────────────────────────────────────────────────────────
+    /// @notice Stake a bond behind a service. Anyone may add to it; only the payee can take it out.
+    ///         Each refund the seller causes takes up to the call's price from it and credits the buyer.
+    function postBond(uint256 serviceId, uint256 amount) external nonReentrant {
+        if (serviceId == 0 || serviceId > serviceCount) revert UnknownService();
+        if (amount == 0) revert InvalidParam();
+        address token = _services[serviceId].token;
+        uint256 before = IERC20(token).balanceOf(address(this));
+        IERC20(token).safeTransferFrom(msg.sender, address(this), amount);
+        uint256 received = IERC20(token).balanceOf(address(this)) - before;
+        bondOf[serviceId] += received;
+        bonded[token] += received;
+        emit BondPosted(serviceId, msg.sender, received, bondOf[serviceId]);
+    }
+
+    /// @notice Start the withdraw delay for part of the bond. It stays slashable until executed.
+    function requestBondWithdraw(uint256 serviceId, uint256 amount) external {
+        if (serviceId == 0 || serviceId > serviceCount) revert UnknownService();
+        if (msg.sender != _services[serviceId].payee) revert NotPayee();
+        if (amount == 0 || amount > bondOf[serviceId]) revert InvalidParam();
+        uint64 nowTs = uint64(block.timestamp);
+        pendingBondWithdrawal[serviceId] = Withdrawal({amount: amount, requestedAt: nowTs});
+        emit BondWithdrawRequested(serviceId, amount, nowTs);
+    }
+
+    function executeBondWithdraw(uint256 serviceId) external nonReentrant {
+        if (serviceId == 0 || serviceId > serviceCount) revert UnknownService();
+        Service storage s = _services[serviceId];
+        if (msg.sender != s.payee) revert NotPayee();
+        Withdrawal memory w = pendingBondWithdrawal[serviceId];
+        if (w.amount == 0) revert NothingPending();
+        uint256 unlocksAt = uint256(w.requestedAt) + WITHDRAW_DELAY;
+        if (block.timestamp < unlocksAt) revert WithdrawLocked(unlocksAt);
+        uint256 bond = bondOf[serviceId];
+        uint256 amount = w.amount < bond ? w.amount : bond; // slashes during the delay may have reduced it
+        delete pendingBondWithdrawal[serviceId];
+        bondOf[serviceId] = bond - amount;
+        bonded[s.token] -= amount;
+        IERC20(s.token).safeTransfer(s.payee, amount);
+        emit BondWithdrawn(serviceId, s.payee, amount, bond - amount);
+    }
+
+    function reputation(uint256 serviceId) external view returns (Reputation memory) {
+        return _reputation[serviceId];
+    }
+
     // ─── Settlement ───────────────────────────────────────────────────────────
     /// @notice Permissionless. Each item is settled or skipped (with a Skipped event) independently.
     function settleBatch(Voucher[] calldata v, Attestation[] calldata a) external nonReentrant {
@@ -389,10 +463,12 @@ contract ClauseEscrow is EIP712, ReentrancyGuard {
             uint256 fee = (price * s.feeBps) / 10_000;
             balanceOf[s.payee][s.token] += price - fee;
             if (fee != 0) balanceOf[treasury][s.token] += fee;
+            _reputation[v.serviceId].paid++;
             emit Paid(v.callId, v.serviceId, s.payee, price - fee, fee);
         } else {
             balanceOf[v.buyer][s.token] += price;
             emit Refunded(v.callId, v.serviceId, v.buyer, price);
+            _slash(v.callId, v.serviceId, s.token, v.buyer, price);
         }
 
         // 9. Emit Adjudicated(callId, circuitId, verdict, fullInputBytes).
@@ -508,8 +584,13 @@ contract ClauseEscrow is EIP712, ReentrancyGuard {
         (bool ok, uint8 verdict) = _eval(s.processor, s.circuitId, input);
         if (!ok) revert ProcessorCallFailed();
         emit Disputed(callId, msg.sender);
-        if (verdict == 1) _payPot(callId, p, s, Resolution.DisputeRejected);
-        else _refundPot(callId, p, s, Resolution.DisputeRefunded);
+        if (verdict == 1) {
+            _reputation[p.serviceId].disputesWon++;
+            _payPot(callId, p, s, Resolution.DisputeRejected);
+        } else {
+            _reputation[p.serviceId].disputesLost++;
+            _refundPot(callId, p, s, Resolution.DisputeRefunded);
+        }
         emit Adjudicated(callId, s.circuitId, verdict, input);
     }
 
@@ -572,6 +653,7 @@ contract ClauseEscrow is EIP712, ReentrancyGuard {
         balanceOf[s.payee][s.token] += amount - fee;
         if (fee != 0) balanceOf[treasury][s.token] += fee;
         callStatus[callId] = CallStatus.Paid;
+        _reputation[p.serviceId].paid++;
         emit Paid(callId, p.serviceId, s.payee, amount - fee, fee);
         emit Resolved(callId, uint8(how));
     }
@@ -582,7 +664,24 @@ contract ClauseEscrow is EIP712, ReentrancyGuard {
         balanceOf[p.buyer][s.token] += amount;
         callStatus[callId] = CallStatus.Refunded;
         emit Refunded(callId, p.serviceId, p.buyer, amount);
+        _slash(callId, p.serviceId, s.token, p.buyer, amount);
         emit Resolved(callId, uint8(how));
+    }
+
+    /// @dev Every refund is a call the seller failed to deliver as promised: record it, and compensate the buyer
+    ///      from the seller's bond with up to the call's price (whatever bond is left).
+    function _slash(bytes32 callId, uint256 serviceId, address token, address buyer, uint256 price) internal {
+        Reputation storage r = _reputation[serviceId];
+        r.refunded++;
+        uint256 bond = bondOf[serviceId];
+        uint256 take = price < bond ? price : bond;
+        if (take == 0) return;
+        bondOf[serviceId] = bond - take;
+        bonded[token] -= take;
+        balanceOf[buyer][token] += take;
+        totalBalance[token] += take;
+        r.slashed += uint128(take);
+        emit Slashed(callId, serviceId, buyer, take, bond - take);
     }
 
     /// @notice Gas-free verdict preview through the same processor the escrow uses.
@@ -596,14 +695,34 @@ contract ClauseEscrow is EIP712, ReentrancyGuard {
     }
 
     // ─── Internals ────────────────────────────────────────────────────────────
-    /// @dev [VERIFY — partner-owned] The ONLY place the processor ABI is assumed.
-    ///      Any return value other than exactly 1 is treated as 0 (refund).
+    /// @dev The ONLY place the processor ABI is used. TAP-02 §6: `eval(uint256 id, bytes inputs) returns (bytes)`;
+    ///      the verdict is output 0 = bit 0 of the first returned byte (LSB-first packing).
+    ///      The return data is read defensively: at most 32 bytes are copied at a time (no return-data bomb),
+    ///      and anything that is not well-formed ABI `bytes` with at least one byte — a revert, an empty
+    ///      return, a pre-TAP-02 `uint8` word, an out-of-range offset — yields ok = false, which settleBatch
+    ///      skips as ProcessorCallFailed and dispute/previewVerdict revert on. Funds never move on a bad answer.
     function _eval(address processor, uint256 circuitId, bytes memory input) internal view returns (bool ok, uint8 verdict) {
-        (bool success, bytes memory ret) =
-            processor.staticcall(abi.encodeCall(IClauseProcessor.eval, (circuitId, input)));
-        if (!success || ret.length < 32) return (false, 0);
-        uint256 raw = abi.decode(ret, (uint256));
-        return (true, raw == 1 ? 1 : 0);
+        bytes memory data = abi.encodeCall(IClauseProcessor.eval, (circuitId, input));
+        bool success;
+        uint256 first; // 0 = no usable output byte; otherwise 1 + the first output byte
+        assembly ("memory-safe") {
+            success := staticcall(gas(), processor, add(data, 0x20), mload(data), 0, 0)
+            let size := returndatasize()
+            // ABI `bytes`: [offset][length][data, padded]. Need offset + 0x40 <= size, i.e. a length word and one data word.
+            if and(success, iszero(lt(size, 0x60))) {
+                returndatacopy(0, 0, 0x20)
+                let off := mload(0)
+                if and(lt(off, size), iszero(gt(add(off, 0x40), size))) {
+                    returndatacopy(0, off, 0x20)
+                    if iszero(iszero(mload(0))) {
+                        returndatacopy(0, add(off, 0x20), 0x20)
+                        first := add(1, byte(0, mload(0)))
+                    }
+                }
+            }
+        }
+        if (!success || first == 0) return (false, 0);
+        return (true, uint8((first - 1) & 1));
     }
 
     /// @dev 41-byte unified input, PRD §4. Big-endian packed. [VERIFY against real eval ABI]

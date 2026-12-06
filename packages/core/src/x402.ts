@@ -38,6 +38,8 @@ export interface ClauseExtension {
   callId: string;
   serviceId: string;
   circuitId: string;
+  /** The processor contract that evaluates `circuitId` (circuit ids are per processor). Buyers can pin it. */
+  processor?: string;
   template: TemplateId;
   /** The exact quoted bytes as UTF-8 text (for humans / agents to read). */
   plaintextQuote: string;

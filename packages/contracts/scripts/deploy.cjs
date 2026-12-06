@@ -1,9 +1,15 @@
 /**
- * Deploy Clause: NetlistProcessor (the rule circuits, evaluated gate by gate on-chain) + ClauseEscrow,
- * then register the two FX services.
+ * Deploy Clause: a circuit processor + ClauseEscrow, then register the two FX services.
+ *
+ * Processor (in order of precedence):
+ *   PROCESSOR_ADDRESS + CIRCUIT_ID_E/B   a TapeOut processor where the TAP-02 netlists were taped out
+ *                                        (scripts/tapeout.cjs) — processorKind "tapeout"
+ *   PROCESSOR_KIND=netlist               NetlistProcessor (Clause's own gate format)
+ *   default                              Tap02Processor: Clause's NAND-only implementation of the TAP-02 ABI,
+ *                                        running the same netlist bytes TapeOut takes — processorKind "tap02-local"
  *
  * Local (chainId 31337) — zero config:
- *   MockUSD test token, NetlistProcessor with the Clause NAND netlists, ClauseEscrow, two services.
+ *   MockUSD test token, Tap02Processor with the Clause TAP-02 netlists, ClauseEscrow, two services.
  *   Hardhat's public test accounts: #1 treasury · #2 gateway · #3 seller signer · #4 seller payee · #5 funder
  *
  * X Layer testnet (1952) / mainnet (196): DEPLOYER_PRIVATE_KEY (funded with OKB for gas) plus
@@ -16,7 +22,7 @@ const fs = require('fs');
 const path = require('path');
 const hre = require('hardhat');
 const { ethers } = hre;
-const { registerNetlists } = require('./netlist-lib.cjs');
+const { registerNetlists, tapeoutNetlists, loadTap02 } = require('./netlist-lib.cjs');
 
 function env(name, fallback) {
   const v = process.env[name];
@@ -82,18 +88,28 @@ async function main() {
     if (/DEV MOCK/.test(notice) && !local) throw new Error('refusing to use the DEV MOCK processor on a public network');
     circuits = { E: BigInt(env('CIRCUIT_ID_E')), B: BigInt(env('CIRCUIT_ID_B')) };
     out.processorKind = 'tapeout';
-  } else {
+  } else if ((process.env.PROCESSOR_KIND ?? 'tap02') === 'netlist') {
     const np = await (await ethers.getContractFactory('NetlistProcessor')).deploy();
     await np.waitForDeployment();
     processor = await np.getAddress();
     circuits = await registerNetlists(np);
     out.processorKind = 'netlist';
     console.log(`NetlistProcessor ${processor} · circuit E ${circuits.E} · circuit B ${circuits.B}`);
+  } else {
+    // Default: the Clause TAP-02 processor running the exact netlist bytes a TapeOut processor takes.
+    const tp = await (await ethers.getContractFactory('Tap02Processor')).deploy();
+    await tp.waitForDeployment();
+    processor = await tp.getAddress();
+    circuits = await tapeoutNetlists(tp);
+    out.processorKind = 'tap02-local';
+    out.netlists = { E: loadTap02('E').keccak256, B: loadTap02('B').keccak256 };
+    console.log(`Tap02Processor ${processor} (Clause, TAP-02 ABI) · circuit E ${circuits.E} · circuit B ${circuits.B}`);
   }
 
   const escrow = await (await ethers.getContractFactory('ClauseEscrow')).deploy(treasury, feeBps, disputeWindow);
   await escrow.waitForDeployment();
   const escrowAddress = await escrow.getAddress();
+  out.deployBlock = (await escrow.deploymentTransaction().wait()).blockNumber;
   console.log(`ClauseEscrow ${escrowAddress} (treasury ${treasury}, fee ${feeBps} bps, dispute window ${disputeWindow}s)`);
 
   Object.assign(out, {
@@ -118,6 +134,22 @@ async function main() {
     out.services = { fxSealed: { id: sealed, template: 'E' }, fxLive: { id: live, template: 'B' } };
     Object.assign(out, { gateway, sellerSigner, payee, price: price.toString(), grace });
     console.log(`registered services: E=${sealed} B=${live}`);
+
+    // Seller bond behind each demo service: BOND_AMOUNT base units (default 100 calls' worth with a test token,
+    // none with a real token unless set). With a test token the deployer mints it; otherwise it must hold it.
+    const bond = BigInt(process.env.BOND_AMOUNT || (out.testToken ? (price * 100n).toString() : '0'));
+    if (bond > 0n) {
+      const erc20 = await ethers.getContractAt(
+        ['function mint(address,uint256)', 'function approve(address,uint256) returns (bool)', 'function balanceOf(address) view returns (uint256)'],
+        token,
+      );
+      if (out.testToken) await (await erc20.mint(deployer.address, bond * 2n)).wait();
+      else if ((await erc20.balanceOf(deployer.address)) < bond * 2n) throw new Error(`deployer needs ${bond * 2n} token units to post BOND_AMOUNT on both services`);
+      await (await erc20.approve(await escrow.getAddress(), bond * 2n)).wait();
+      for (const id of [sealed, live]) await (await escrow.postBond(id, bond)).wait();
+      out.bond = bond.toString();
+      console.log(`seller bond ${bond} on each service (each failed call slashes up to the price to the buyer)`);
+    }
   }
 
   const dir = path.join(__dirname, '..', 'deployments');

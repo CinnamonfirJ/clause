@@ -80,9 +80,29 @@ export class RateFeed {
     return this.inflight;
   }
 
+  /**
+   * Refresh the table in the background so a quote never waits on a cold upstream fetch (two sources at
+   * 4 s each could otherwise outlast the gateway's quote timeout). Returns a stop function.
+   */
+  keepWarm(intervalMs = Math.max(5_000, this.ttlMs / 2)): () => void {
+    const tick = () => void this.load().catch(() => {});
+    tick();
+    const t = setInterval(tick, intervalMs);
+    t.unref?.();
+    return () => clearInterval(t);
+  }
+
   async rate(pair: string): Promise<LiveRate> {
     if (!/^[A-Z]{6}$/.test(pair)) throw new Error('pair must be like USDNGN');
-    const t = await this.load();
+    // Stale-while-revalidate: with a table in hand (≤ 10 min old), answer from it now and refresh in the background,
+    // so a quote never waits on an upstream fetch that could outlast the gateway's 4 s quote timeout.
+    let t: Table;
+    if (this.table && Date.now() - this.table.fetchedAt < 600_000) {
+      t = this.table;
+      if (Date.now() - t.fetchedAt >= this.ttlMs) void this.load().catch(() => {});
+    } else {
+      t = await this.load();
+    }
     const base = t.rates[pair.slice(0, 3)];
     const quote = t.rates[pair.slice(3)];
     if (!base || !quote) throw new Error(`${pair} not quoted by ${t.source}`);

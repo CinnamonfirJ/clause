@@ -57,6 +57,10 @@ if (dotenv('DEPLOYMENT_FILE')) {
   };
 }
 
+// Pin the gateway to its own port: an inherited PORT (e.g. set by a preview tool for the web app) would otherwise
+// make the gateway take the web port and serve a stale build.
+const GATEWAY_PORT = process.env.GATEWAY_PORT ?? '8787';
+env = { ...env, PORT: GATEWAY_PORT, PUBLIC_URL: process.env.PUBLIC_URL ?? `http://localhost:${GATEWAY_PORT}`, SERVE_WEB_DIST: 'false' };
 const gateway = run('npm', ['run', 'dev', '-w', '@clause/gateway'], { env });
 children.push(gateway);
 children.push(run('npm', ['run', 'dev', '-w', '@clause/web']));

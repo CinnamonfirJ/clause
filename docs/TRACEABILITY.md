@@ -1,5 +1,7 @@
 # PRD traceability matrix
 
+> **Historical (Nov 25 MVP).** Rows below describe the first build, which used batch settlement and a simulated mode. The current architecture (escrow pots, TAP-02 circuits, `Tap02Processor`) and its feature status are in [FINAL_IMPLEMENTATION_REPORT.md](FINAL_IMPLEMENTATION_REPORT.md) §4. Test counts are in [TEST_RESULTS.md](TEST_RESULTS.md).
+
 PRD requirement → implementation → user-facing behaviour → acceptance criterion → test coverage.
 
 Status key: ✅ implemented and verified by an automated test or a browser run · 🟡 implemented, not fully verified · 🟦 partner-owned (Tape X) · ⛔ blocked on partner / external · ⬜ outside MVP (PRD "CUT" or not a build task).
