@@ -47,64 +47,70 @@ for bid, first, _ in BLOCKS:
         sys.exit(f"could not find the start of {bid}: {first!r}")
 ends = starts[1:] + [len(W)]
 
-# ─── Keep speech, shorten pauses ────────────────────────────────────────────
-PAD = 0.14          # breath kept around speech
-GAP_IN = 0.40       # longest pause inside a block
-GAP_BLOCK = 0.75    # pause between blocks (the screen changes in the middle of it)
-spans = []          # (src_start, src_end, block_index)
-for b, (i0, i1) in enumerate(zip(starts, ends)):
-    cur = None
-    for w in W[i0:i1]:
-        s, e = w["s"] - PAD, w["e"] + PAD
-        if cur and s - cur[1] <= GAP_IN:
-            cur[1] = max(cur[1], e)
-        else:
-            if cur:
-                spans.append((cur[0], cur[1], b))
-            cur = [s, e]
-    spans.append((cur[0], cur[1], b))
+# ─── Shorten pauses, cutting ONLY inside measured silence ───────────────────
+# The transcriber's word times are approximate, so cuts are placed by the audio itself: silencedetect finds the
+# real pauses, and only their middles are removed. Speech, its breath-in and its decay are never touched.
+KEEP_AFTER = 0.30   # silence kept after speech (lets words decay naturally)
+KEEP_BEFORE = 0.18  # silence kept before speech (the breath-in)
+BLOCK_GAP = 0.80    # total pause kept between blocks (the screen changes in the middle of it)
+det = subprocess.run(["ffmpeg", "-hide_banner", "-i", src, "-af", "silencedetect=noise=-38dB:d=0.35", "-f", "null", "-"],
+                     capture_output=True, text=True).stderr
+sil, s0 = [], None
+for line in det.splitlines():
+    a = re.search(r"silence_start: (-?[\d.]+)", line)
+    b = re.search(r"silence_end: ([\d.]+)", line)
+    if a: s0 = max(0.0, float(a.group(1)))
+    if b and s0 is not None: sil.append((s0, float(b.group(1)))); s0 = None
+src_len = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", src],
+                               capture_output=True, text=True).stdout)
+if s0 is not None: sil.append((s0, src_len))
 
-# Lay the spans out on the new timeline.
-out_spans, t, block_start = [], 0.25, {}
-for k, (s, e, b) in enumerate(spans):
-    s = max(0.0, s)
-    if k > 0:
-        prev_b = spans[k - 1][2]
-        gap_src = s - spans[k - 1][1]
-        gap = GAP_BLOCK if b != prev_b else min(max(gap_src, 0.12), GAP_IN)
-        if b != prev_b:
-            block_start[b] = t + gap / 2
-        t += gap
-    out_spans.append((s, e, t))
-    t += e - s
-total = t + 0.9
-block_start[0] = 0.0
+# Which pause separates block b-1 from block b: the longest silence between their last and first words.
+boundary_sil = {}
+for b in range(1, len(BLOCKS)):
+    last_prev, first_cur = W[starts[b] - 1]["e"], W[starts[b]]["s"]
+    cands = [x for x in sil if x[1] > last_prev - 0.3 and x[0] < first_cur + 0.3]
+    if cands: boundary_sil[b] = max(cands, key=lambda x: x[1] - x[0])
 
+removed = []   # (src_from, src_to): audio taken out, always strictly inside a silence
+for k, (a, z) in enumerate(sil):
+    blk = next((b for b, x in boundary_sil.items() if x == (a, z)), None)
+    if a <= 0.01:                      # leading silence: keep 0.25 s
+        if z - 0.25 > 0: removed.append((0.0, z - 0.25)); continue
+    if z >= src_len - 0.01:            # trailing silence: keep 0.9 s
+        if a + 0.9 < z: removed.append((a + 0.9, z)); continue
+    keep = BLOCK_GAP if blk else KEEP_AFTER + KEEP_BEFORE
+    if z - a > keep + 0.05:
+        after = keep * KEEP_AFTER / (KEEP_AFTER + KEEP_BEFORE)
+        removed.append((a + after, z - (keep - after)))
+
+import json as _j; open(os.path.join(OUT, "vo-removed.json"), "w").write(_j.dumps(removed))
 def remap(x):
-    """Source time → new time (clamped into the span that holds it)."""
-    best = None
-    for s, e, n in out_spans:
-        if s <= x <= e:
-            return n + (x - s)
-        if x < s:
-            return n if best is None else best
-        best = n + (e - s)
-    return best
+    """Source time → new time."""
+    return x - sum(min(z, x) - a for a, z in removed if a < x)
 
-# ─── Audio: cut + clean ─────────────────────────────────────────────────────
-parts = [f"[0:a]atrim={s:.3f}:{e:.3f},asetpts=PTS-STARTPTS,afade=t=in:d=0.03,afade=t=out:st={e - s - 0.04:.3f}:d=0.04[p{k}]"
-         for k, (s, e, _) in enumerate(out_spans)]
-silences, chain = [], []
-for k, (s, e, n) in enumerate(out_spans):
-    lead = n - (out_spans[k - 1][2] + out_spans[k - 1][1] - out_spans[k - 1][0] if k else 0)
-    silences.append(f"anullsrc=r=48000:cl=mono,atrim=0:{max(lead, 0.001):.3f}[z{k}]")
-    chain += [f"[z{k}]", f"[p{k}]"]
-tail = f"anullsrc=r=48000:cl=mono,atrim=0:{total - (out_spans[-1][2] + out_spans[-1][1] - out_spans[-1][0]):.3f}[zt]"
+kept, cur = [], 0.0
+for a, z in sorted(removed):
+    if a > cur: kept.append((cur, a))
+    cur = max(cur, z)
+if cur < src_len: kept.append((cur, src_len))
+total = sum(z - a for a, z in kept)
+block_start = {0: 0.0}
+for b in range(1, len(BLOCKS)):
+    if b in boundary_sil:
+        a, z = boundary_sil[b]
+        block_start[b] = (remap(a) + remap(z)) / 2      # middle of the kept pause
+    else:
+        block_start[b] = remap(W[starts[b]]["s"]) - 0.12  # no pause: cut just before the first word
+
+# ─── Audio: keep the kept ranges (with 15 ms micro-fades at each join), then clean ─────────────
+parts = [f"[0:a]atrim={a:.4f}:{z:.4f},asetpts=PTS-STARTPTS,afade=t=in:d=0.015,afade=t=out:st={max(0, z - a - 0.015):.4f}:d=0.015[p{k}]"
+         for k, (a, z) in enumerate(kept)]
 clean = ("highpass=f=85,lowpass=f=13000,afftdn=nf=-28:tn=1,deesser=i=0.35,"
          "equalizer=f=220:t=q:w=1.2:g=-2,equalizer=f=3200:t=q:w=1.4:g=2,"
          "acompressor=threshold=-22dB:ratio=3:attack=6:release=140:makeup=2,"
          "loudnorm=I=-16:TP=-1.5:LRA=8")
-fc = ";".join(parts + silences + [tail]) + ";" + "".join(chain) + f"[zt]concat=n={len(chain) + 1}:v=0:a=1,aformat=sample_rates=48000:channel_layouts=mono,{clean}[a]"
+fc = ";".join(parts) + ";" + "".join(f"[p{k}]" for k in range(len(kept))) + f"concat=n={len(kept)}:v=0:a=1,aformat=sample_rates=48000:channel_layouts=mono,{clean}[a]"
 script = os.path.join(OUT, "vo-filter.txt")
 open(script, "w").write(fc)
 subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", src, "-/filter_complex", script, "-map", "[a]", "-ar", "48000", os.path.join(OUT, "vo-clean.wav")], check=True)

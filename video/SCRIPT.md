@@ -57,6 +57,42 @@
 
 ---
 
+**[A1 · Slide 1: title]**
+> AI agents now pay for APIs on their own. PennyHound is the guard dog for your agent's money. Think PayPal buyer protection, built for agents.
+
+**[A2 · Slide 2: the problem]**
+> x402 proves the buyer paid. It doesn't prove the seller delivered. If the API is down, late, or sends the wrong data, the agent's money is gone. And at machine speed, nobody's watching.
+
+**[A3 · Slide 3: the solution]**
+> PennyHound watches every call. The payment waits in escrow on X Layer. Delivered as promised? The seller gets paid. Down, late, or wrong? PennyHound brings the money back automatically, and the seller's bond pays a penalty. Disputes are judged on-chain by a public TAP-02 circuit.
+
+**[A4 · Slide 4: what ships]**
+> It's live on X Layer testnet. Let's watch it guard.
+
+**[B1 · Home → sign up]**
+> I sign up with just a name. No wallet, no crypto. PennyHound gives me an API key and test credit.
+
+**[B2 · Paid call]**
+> My agent calls an exchange-rate API. The payment is held in escrow, the data arrives on time, and the seller gets paid. One cent.
+
+**[B3 · API down → refund]**
+> Now the API goes down. Nobody clicks anything. PennyHound refunds me automatically, and the seller's bond pays me the price again. Failing costs the seller, not the buyer.
+
+**[B4 · Receipt]**
+> Every call gets a receipt, with each step linked to its transaction on X Layer.
+
+**[B5 · Verify on-chain]**
+> And you don't have to trust our server. This page reads directly from the chain. Refund amount, recipient, seller not paid, bond paid out. All green.
+
+**[B6 · APIs page: bonds + record]**
+> Every API shows its bond and an on-chain track record: paid, refunded, and disputes lost.
+
+**[B7 · Agent jobs: ERC-8183]**
+> PennyHound also evaluates ERC-8183 agent jobs. The circuit decides who gets paid, and no person can overrule it.
+
+**[B8 · End card]**
+> x402 proves payment. PennyHound guards it until delivery. A guard dog for your agent's money.
+
 ## What the viewer sees under each block
 
 | Block | Screen |
