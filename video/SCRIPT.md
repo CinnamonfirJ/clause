@@ -66,8 +66,8 @@
 **[A3 · Slide 3: the solution]**
 > PennyHound watches every call. The payment waits in escrow on X Layer. Delivered as promised? The seller gets paid. Down, late, or wrong? PennyHound brings the money back automatically, and the seller's bond pays a penalty. Disputes are judged on-chain by a public TAP-02 circuit.
 
-**[R · The research: the real arXiv pages, key lines highlighted]** (NEW: record this on its own and send it, about 14 seconds)
-> This isn't just our idea. A May 2026 paper found five practical attacks on x402, where agents can pay and still get nothing. Another proposes guaranteed compensation when an agent's task fails. PennyHound enforces that on-chain, call by call.
+**[R · The research: the real arXiv pages, key lines highlighted]** (recorded separately and spliced in)
+> This isn't just our idea. Researchers have identified this weakness too. A May 2026 paper found five practical attacks on x402, where agents can pay and still get nothing. Another proposes guaranteed compensation when an agent's task fails. PennyHound enforces that on-chain, call by call.
 
 *On screen: "Five Attacks on x402 Agentic Payment Protocol" (Li, Wang & Wang, arXiv 2605.11781) with "five concrete attacks" and "paid-but-denied outcomes" highlighted, then "Quantifying Trust: Financial Risk Management for Trustworthy AI Agents" (Hua et al., arXiv 2604.03976) with "predefined and contractually enforceable compensation in cases of execution failure" highlighted.*
 

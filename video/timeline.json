@@ -4,6 +4,8 @@
     { "id": "A1", "slide": 1, "dur": 8 },
     { "id": "A2", "slide": 2, "dur": 12 },
     { "id": "A3", "slide": 3, "dur": 15 },
+    { "id": "R", "dur": 20, "src": "research-raw.mp4", "_doc": "Word-cued: each range after the first starts on the spoken word given. Raw times measured from the footage (highlight sweeps start at 2.7, 4.9 and 13.0 s; paper 2 is loaded from 10.4 s).",
+      "ranges": [[1.0, 2.7], [2.7, 4.9, "five-0.15"], [4.9, 7.4, "pay-0.15"], [11.4, 13.0, "another-0.1"], [13.0, 18.5, "compensation-0.5"]] },
     { "id": "A4", "slide": 4, "dur": 5 },
     { "id": "B1", "dur": 9, "ranges": [[3.5, 6.5], [7.6, 21.2]] },
     { "id": "B2", "dur": 10, "ranges": [[23.0, 25.6], [33.5, 43.3]] },

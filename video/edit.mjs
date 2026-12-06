@@ -24,6 +24,7 @@ const opt = (k) => (args.includes(k) ? args[args.indexOf(k) + 1] : undefined);
 const audio = opt('--audio') ? resolve(opt('--audio')) : null;
 const tl = JSON.parse(readFileSync(join(here, 'timeline.json'), 'utf8'));
 const blocks = tl.blocks;
+let blockStart = null;
 const RAW = join(out, 'demo-raw.mp4');
 const BG = '0x0A0B12';
 const FPS = 30;
@@ -53,6 +54,7 @@ if (audio) {
     console.log('block starts from pauses:', starts.map((x) => x.toFixed(2)).join(', '));
   }
   if (starts.length !== blocks.length) throw new Error(`need ${blocks.length} block starts, got ${starts.length}`);
+  blockStart = starts;
   blocks.forEach((b, i) => (b.dur = +((starts[i + 1] ?? total + 0.6) - starts[i]).toFixed(3)));
 }
 
@@ -69,6 +71,32 @@ for (const [i, b] of blocks.entries()) {
       '-vf', `scale=3840:-1,zoompan=z='1+0.035*on/${frames}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=1920x1080:fps=${FPS},${fade(b.dur)},format=yuv420p`,
       '-frames:v', String(frames), '-c:v', 'libx264', '-crf', '17', '-preset', 'medium', file,
     ]);
+  } else if (b.ranges.some((r) => r.length > 2)) {
+    // Word-cued block: each range after the first starts on a spoken word (third element, e.g. "five" or
+    // "compensation-0.4"), read from out/vo-words-clean.json, and is sped or slowed to fill until the next cue.
+    if (!blockStart) throw new Error(`${b.id} is word-cued; it needs --audio`);
+    const words = JSON.parse(readFileSync(join(out, 'vo-words-clean.json'), 'utf8'));
+    const norm = (t) => t.toLowerCase().replace(/[^a-z0-9']/g, '');
+    let from = blockStart[i];
+    const at = b.ranges.map(([, , cue], k) => {
+      if (k === 0) return 0;
+      const [word, shift] = cue.split(/(?=[+-]\d)/);
+      const w = words.find((x) => x.s >= from - 0.3 && norm(x.w) === norm(word));
+      if (!w || w.s > blockStart[i] + b.dur) throw new Error(`${b.id}: cue "${cue}" not spoken in the block`);
+      from = w.s;
+      return Math.max(0, w.s + Number(shift ?? 0) - blockStart[i]);
+    });
+    const parts = b.ranges.map(([a, z], k) => {
+      const len = (at[k + 1] ?? b.dur) - at[k];
+      const sp = (z - a) / len;
+      console.log(`${b.id}.${k}: raw ${a}-${z} → ${at[k].toFixed(2)}s +${len.toFixed(2)}s (×${sp.toFixed(2)})`);
+      return `[0:v]trim=${a}:${z},setpts=(PTS-STARTPTS)/${sp.toFixed(5)},fps=${FPS},trim=0:${len.toFixed(4)},setpts=PTS-STARTPTS[r${k}]`;
+    });
+    ff([
+      '-i', join(out, b.src ?? 'demo-raw.mp4'),
+      '-filter_complex', `${parts.join(';')};${b.ranges.map((_, k) => `[r${k}]`).join('')}concat=n=${b.ranges.length}:v=1:a=0,tpad=stop_mode=clone:stop_duration=1,trim=0:${b.dur},setpts=PTS-STARTPTS,${fade(b.dur)},format=yuv420p[v]`,
+      '-map', '[v]', '-c:v', 'libx264', '-crf', '17', '-preset', 'medium', file,
+    ]);
   } else {
     const src = b.ranges.reduce((s, [a, z]) => s + (z - a), 0);
     const speed = Math.min(2.2, Math.max(0.65, src / b.dur));
@@ -76,7 +104,7 @@ for (const [i, b] of blocks.entries()) {
     const cat = `${b.ranges.map((_, k) => `[r${k}]`).join('')}concat=n=${b.ranges.length}:v=1:a=0[c]`;
     const hold = Math.max(0, b.dur - src / speed);
     ff([
-      '-i', RAW,
+      '-i', b.src ? join(out, b.src) : RAW,
       '-filter_complex', `${trims};${cat};[c]setpts=PTS/${speed.toFixed(4)},fps=${FPS},tpad=stop_mode=clone:stop_duration=${hold.toFixed(3)},trim=0:${b.dur},setpts=PTS-STARTPTS,${fade(b.dur)},format=yuv420p[v]`,
       '-map', '[v]', '-c:v', 'libx264', '-crf', '17', '-preset', 'medium', file,
     ]);

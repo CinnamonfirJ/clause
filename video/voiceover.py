@@ -15,9 +15,10 @@ src, words_json = sys.argv[1], sys.argv[2]
 # What was actually said, block by block (the transcriber's mishearings corrected). `first` = the first spoken
 # word(s) of the block as the transcriber wrote them, used to find where each block starts.
 BLOCKS = [
-    ("A1", "EI agents now", "AI agents now pay for APIs on their own. PennyHound is the guard dog for your agent's money. Think PayPal buyer protection, built for agents."),
+    ("A1", "AI agents now", "AI agents now pay for APIs on their own. PennyHound is the guard dog for your agent's money. Think PayPal buyer protection, built for agents."),
     ("A2", "X402 proves the buyer", "x402 proves the buyer paid. It doesn't prove the seller delivered. If the API is down, late, or sends the wrong data, the agent's money is gone. And at machine speed, nobody is watching."),
     ("A3", "PennyHound watches", "PennyHound watches every call. The payment waits in escrow on X Layer. Delivered as promised? The seller gets paid. Down, late, or wrong? PennyHound brings the money back automatically, and the seller's bond pays a penalty. Disputes are judged on-chain by a public TAP-02 circuit."),
+    ("R", "This isn't just", "This isn't just our idea. Researchers have identified this weakness too. A May 2026 paper found five practical attacks on x402, where agents can pay and still get nothing. Another proposes guaranteed compensation when an agent's task fails. PennyHound enforces that on-chain, call by call."),
     ("A4", "It's live", "It's live on X Layer testnet, so let's watch it guard."),
     ("B1", "I sign up", "I sign up with just a name. No wallet, no crypto. And PennyHound gives me an API key and test credit."),
     ("B2", "My agent calls", "My agent calls an exchange-rate API. The payment is held in escrow. The data arrives on time, and the seller gets paid. One cent."),
@@ -142,7 +143,7 @@ for b, (bid, _, text) in enumerate(BLOCKS):
         for k in range(2, len(idx) - 1):
             if said[idx[k - 1]].endswith(","):
                 l, r = len(" ".join(said[i] for i in idx[:k])), len(" ".join(said[i] for i in idx[k:]))
-                if l <= MAX + 4 and r <= MAX + 4 and abs(l - r) < score:
+                if l <= MAX + 10 and r <= MAX + 10 and abs(l - r) < score:
                     best, score = k, abs(l - r)
         if best:
             return [idx[:best], idx[best:]]
@@ -184,6 +185,9 @@ for s, e, txt in events:
     ass += f"Dialogue: 0,{ass_time(s)},{ass_time(e)},Cap,,0,0,0,,{{\\fad(90,90)}}{txt}\n"
 open(os.path.join(OUT, "captions.ass"), "w", encoding="utf-8").write(ass)
 
+# Every spoken word on the cleaned timeline (edit.mjs uses these to land on-screen moments on the words).
+open(os.path.join(OUT, "vo-words-clean.json"), "w").write(json.dumps(
+    [{"w": w["w"].strip(), "s": round(remap(w["s"]), 3), "e": round(remap(w["e"]), 3)} for w in W], indent=0))
 starts_new = [block_start[b] for b in range(len(BLOCKS))]
 open(os.path.join(OUT, "vo-blocks.txt"), "w").write(",".join(f"{x:.3f}" for x in starts_new))
 print("blocks:", " ".join(f"{BLOCKS[b][0]}@{x:.2f}" for b, x in enumerate(starts_new)))
