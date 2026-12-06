@@ -1,0 +1,7 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "installCommand": "npm ci --include=dev",
+  "buildCommand": "npm run build -w @clause/web",
+  "outputDirectory": "packages/web/dist",
+  "framework": null
+}

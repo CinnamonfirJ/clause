@@ -1,0 +1,44 @@
+# Render Blueprint: the PennyHound gateway (API + crank + demo FX seller), which also serves the site.
+# Render dashboard → New → Blueprint → pick this repo. You are asked for the values marked `sync: false`.
+services:
+  - type: web
+    name: pennyhound
+    runtime: node
+    plan: free            # free sleeps after 15 min idle; use "starter" + the disk below to keep it awake and keep accounts
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /v1/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      - key: DEPLOYMENT_FILE
+        value: packages/contracts/deployments/xlayerTestnet.json
+      - key: RPC_URL
+        value: https://testrpc.xlayer.tech/terigon
+      - key: TOKEN_DECIMALS
+        value: "6"
+      - key: DISPUTE_WINDOW
+        value: "120"
+      - key: DEMO_ALLOW_GLOBAL_KILL
+        value: "false"
+      - key: ACCOUNT_SECRET
+        generateValue: true
+      - key: CRANK_TOKEN
+        generateValue: true
+      # Secrets: paste from your local .env (never commit them).
+      - key: GATEWAY_PRIVATE_KEY
+        sync: false
+      - key: SELLER_PRIVATE_KEY
+        sync: false
+      - key: DEMO_FUNDER_PRIVATE_KEY
+        sync: false
+      # The Vercel site's address, for receipt links (e.g. https://pennyhound.vercel.app).
+      - key: WEB_URL
+        sync: false
+    # Paid plans only: keeps accounts and call history across restarts.
+    # disk:
+    #   name: data
+    #   mountPath: /opt/render/project/src/packages/gateway/data
+    #   sizeGB: 1
