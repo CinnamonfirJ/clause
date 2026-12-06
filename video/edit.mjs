@@ -71,7 +71,7 @@ for (const [i, b] of blocks.entries()) {
     ]);
   } else {
     const src = b.ranges.reduce((s, [a, z]) => s + (z - a), 0);
-    const speed = Math.min(2.2, Math.max(1, src / b.dur));
+    const speed = Math.min(2.2, Math.max(0.65, src / b.dur));
     const trims = b.ranges.map(([a, z], k) => `[0:v]trim=${a}:${z},setpts=PTS-STARTPTS[r${k}]`).join(';');
     const cat = `${b.ranges.map((_, k) => `[r${k}]`).join('')}concat=n=${b.ranges.length}:v=1:a=0[c]`;
     const hold = Math.max(0, b.dur - src / speed);
@@ -91,11 +91,19 @@ writeFileSync(list, clips.map((c) => `file '${c.replace(/\\/g, '/')}'`).join('\n
 const silent = join(work, 'joined.mp4');
 ff(['-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', silent]);
 const final = join(out, audio ? 'pennyhound-demo.mp4' : 'pennyhound-preview.mp4');
+const captions = opt('--captions');
 if (audio) {
-  // Light clean-up: high-pass rumble, gentle compression, loudness to -16 LUFS (online video norm).
-  ff(['-i', silent, '-i', audio, '-map', '0:v', '-map', '1:a', '-c:v', 'copy',
-      '-af', 'highpass=f=80,acompressor=threshold=-20dB:ratio=3:attack=5:release=120,loudnorm=I=-16:TP=-1.5:LRA=11,apad',
-      '-c:a', 'aac', '-b:a', '192k', '-shortest', final]);
+  // With captions: the picture is scaled to 90 % and sits above a caption band in the brand colour, so a caption
+  // never covers the demo. The subtitles are rendered by libass from an ASS file (run from out/ so the path is plain).
+  const vf = captions
+    ? `color=c=${BG}:s=1920x1080:r=${FPS}[bg];[0:v]scale=1728:972:flags=lanczos[pic];[bg][pic]overlay=96:10:shortest=1,` +
+      `drawbox=x=95:y=9:w=1730:h=974:color=0xF5F2FF@0.10:t=1,subtitles=${captions}:fontsdir=.,format=yuv420p[v]`
+    : `[0:v]copy[v]`;
+  // --raw-audio: the voice is already cleaned (video/voiceover.py); otherwise apply a light clean-up here.
+  const af = args.includes('--raw-audio') ? 'volume=1dB,alimiter=limit=0.75:level=false,apad' : 'highpass=f=80,acompressor=threshold=-20dB:ratio=3:attack=5:release=120,loudnorm=I=-16:TP=-1.5:LRA=11,apad';
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', silent, '-i', audio, '-filter_complex', `${vf};[1:a]${af}[a]`,
+      '-map', '[v]', '-map', '[a]', '-c:v', 'libx264', '-crf', '17', '-preset', 'medium', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', '-shortest', final], { cwd: out, stdio: ['ignore', 'pipe', 'inherit'] });
 } else {
   ff(['-i', silent, '-c', 'copy', final]);
 }
